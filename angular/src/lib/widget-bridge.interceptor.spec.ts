@@ -455,7 +455,7 @@ describe("widgetBridgeInterceptor", () => {
     expect(missing.status).toBe(0);
 
     enabled.set(false);
-    await Promise.resolve();
+    TestBed.tick();
     expect(at(handles, 1).disconnect).toHaveBeenCalled();
     const restored = firstValueFrom(http.get(url));
     httpMock.expectOne(url).flush({ via: "proxy" });

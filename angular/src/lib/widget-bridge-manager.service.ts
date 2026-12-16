@@ -3,12 +3,12 @@ import {
   DestroyRef,
   Injectable,
   PLATFORM_ID,
+  effect,
   inject,
   makeEnvironmentProviders,
   untracked,
   type EnvironmentProviders
 } from "@angular/core";
-import { createWatch } from "@angular/core/primitives/signals";
 
 import { WidgetBridgeClient } from "@1inch/widgets";
 import type { WidgetBridgeFetchInit } from "@1inch/widgets";
@@ -30,6 +30,9 @@ export function provideWidgetBridge(config: WidgetBridgeConfig): EnvironmentProv
  *
  * This service owns only the Angular half: it injects the config and platform,
  * feeds the two signals into the client, and disposes on injector destroy.
+ * Every request reads the signals first. An `effect` applies a later change
+ * while nothing is in flight: turning the bridge off drops an open connection,
+ * and a new integrator key reconnects.
  * The connection lifecycle itself lives in `@1inch/widgets/core`, so React and
  * any later adapter share one implementation rather than a copy.
  *
@@ -54,23 +57,13 @@ export class WidgetBridgeManagerService {
 
   constructor() {
     if (!this.isBrowser) return;
-    // `effect()` flushes on the render scheduler. A key change during a call has
-    // to land before that call's fetch promise resolves, which is a microtask,
-    // so this watch runs on the microtask queue instead. `run` cannot be called
-    // from inside the signal write that schedules it.
-    const watch = createWatch(
-      () => {
-        this.push();
-      },
-      (scheduled) => {
-        queueMicrotask(() => scheduled.run());
-      },
-      // Same policy as effect(): a signal write while the watch runs must not throw.
-      true
-    );
-    watch.run();
+    // effect() does not run until a later flush. connect() throws while the
+    // client is still disabled, so the current values are applied in this turn.
+    this.push();
+    effect(() => {
+      this.push();
+    });
     this.destroyRef.onDestroy(() => {
-      watch.destroy();
       this.client.dispose();
     });
   }
@@ -93,9 +86,10 @@ export class WidgetBridgeManagerService {
   }
 
   /**
-   * Same copy as {@link push}, outside any reactive context. A request in the
-   * same turn as a signal write reads the new value here, without waiting for
-   * the microtask watch, and without subscribing the caller's effect to it.
+   * The correctness path. {@link push} from the effect only reacts while nothing
+   * is in flight, and that effect's first run is deferred, so a request reads
+   * the signals here instead of waiting for it. The read stays untracked so the
+   * caller's own effect does not subscribe to them.
    */
   private pushUntracked(): void {
     if (!this.isBrowser) return;

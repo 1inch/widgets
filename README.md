@@ -50,9 +50,10 @@ bootstrapApplication(AppComponent, {
 ```
 
 `enabled` and `integratorKey` are signals the host owns. A server render passes
-constant signals, `signal(false)` and `signal("general")`. Changing
-`integratorKey` reconnects an open bridge. Setting `enabled` to `false`
-disconnects it.
+constant signals, `signal(false)` and `signal("general")`. A request reads those
+signals immediately. An effect applies a change while nothing is in flight:
+changing `integratorKey` reconnects an open bridge, and setting `enabled` to
+`false` disconnects it.
 
 `widgetBridgeInterceptor` still returns an RxJS `Observable`, because that is
 what `HttpClient` requires from an interceptor, and unsubscribing aborts the

@@ -97,9 +97,9 @@ function installWidget(options?: {
   return { connect, handles };
 }
 
-/** The bridge applies a signal write on a microtask, after the write returns. */
-function flushBridgeWatch(): Promise<void> {
-  return Promise.resolve();
+/** Applies a signal change that happened while no request was in flight. */
+function flushBridgeEffects(): void {
+  TestBed.tick();
 }
 
 function setup(partial?: Partial<WidgetBridgeConfig>): {
@@ -194,10 +194,10 @@ describe("WidgetBridgeManagerService", () => {
     expect(at(widget.handles, 1).publishableKey).toBe("pk_acme");
 
     enabled.set(false);
-    await flushBridgeWatch();
+    flushBridgeEffects();
     expect(at(widget.handles, 1).disconnect).toHaveBeenCalled();
     integratorKey.set("ledger");
-    await flushBridgeWatch();
+    flushBridgeEffects();
     expect(widget.handles).toHaveLength(2);
     await expect(service.fetch("/swap")).rejects.toThrow(/disabled/);
 
@@ -246,7 +246,7 @@ describe("WidgetBridgeManagerService", () => {
 
     await waitFor(() => gates.length === 1);
     integratorKey.set("acme");
-    await flushBridgeWatch();
+    flushBridgeEffects();
     expect(at(gates, 0).signal.aborted).toBe(true);
     at(gates, 0).resolve("stale");
     await waitFor(() => gates.length === 2);
@@ -290,16 +290,22 @@ describe("WidgetBridgeManagerService", () => {
     expect(at(gates, 3).publishableKey).toBe("pk_safe");
   });
 
-  it("stops retrying when the integrator keeps changing", async () => {
+  it("finishes an in-flight call when the integrator signal changes during it, then follows the new key", async () => {
     const { service, integratorKey } = setup();
-    installWidget({
+    const widget = installWidget({
       fetch: () => {
         integratorKey.set(integratorKey() === "general" ? "ledger" : "general");
         return Promise.resolve(new Response("x"));
       }
     });
 
-    await expect(service.fetch("/swap")).rejects.toThrow(/changed too many times/);
+    await expect(service.fetch("/swap").then((response) => response.text())).resolves.toBe("x");
+    expect(widget.connect).toHaveBeenCalledTimes(1);
+
+    flushBridgeEffects();
+    await waitFor(() => widget.handles.length === 2);
+    expect(at(widget.handles, 0).disconnect).toHaveBeenCalled();
+    expect(at(widget.handles, 1).publishableKey).toBe("pk_ledger");
   });
 
   it("fails closed when the flag is on but the integrator has no publishable key", async () => {
@@ -608,7 +614,7 @@ describe("WidgetBridgeManagerService", () => {
 
     keySource.set("acme");
     enabledSource.set(false);
-    await flushBridgeWatch();
+    flushBridgeEffects();
     expect(widget.connect).toHaveBeenCalledTimes(1);
     expect(reads).toEqual(readsAfterStart);
   });

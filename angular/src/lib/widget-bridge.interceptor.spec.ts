@@ -10,8 +10,9 @@ import {
   type HttpEvent
 } from "@angular/common/http";
 import { provideHttpClientTesting, HttpTestingController } from "@angular/common/http/testing";
+import { signal, type WritableSignal } from "@angular/core";
 import { TestBed } from "@angular/core/testing";
-import { BehaviorSubject, firstValueFrom, type Observable } from "rxjs";
+import { firstValueFrom, type Observable } from "rxjs";
 
 import {
   WidgetBridgeManagerService,
@@ -40,8 +41,8 @@ interface HandleDouble {
 interface Harness {
   http: HttpClient;
   httpMock: HttpTestingController;
-  enabled$: BehaviorSubject<boolean>;
-  integratorKey$: BehaviorSubject<string>;
+  enabled: WritableSignal<boolean>;
+  integratorKey: WritableSignal<string>;
   calls: RecordedCall[];
   handles: HandleDouble[];
   setResponse: (response: Response | (() => Promise<Response>)) => void;
@@ -65,8 +66,8 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
 }
 
 function setup(partial?: Partial<WidgetBridgeConfig>): Harness {
-  const enabled$ = new BehaviorSubject(true);
-  const integratorKey$ = new BehaviorSubject("general");
+  const enabled = signal(true);
+  const integratorKey = signal("general");
   const calls: RecordedCall[] = [];
   const handles: HandleDouble[] = [];
   let respond: () => Promise<Response> = () => Promise.resolve(jsonResponse({ ok: true }));
@@ -94,8 +95,8 @@ function setup(partial?: Partial<WidgetBridgeConfig>): Harness {
     publishableKeys: KEYS,
     upstreamPrefix: PREFIX,
     ...partial,
-    enabled$: partial?.enabled$ ?? enabled$,
-    integratorKey$: partial?.integratorKey$ ?? integratorKey$
+    enabled: partial?.enabled ?? enabled,
+    integratorKey: partial?.integratorKey ?? integratorKey
   };
   TestBed.configureTestingModule({
     providers: [
@@ -109,8 +110,8 @@ function setup(partial?: Partial<WidgetBridgeConfig>): Harness {
   return {
     http: TestBed.inject(HttpClient),
     httpMock: TestBed.inject(HttpTestingController),
-    enabled$,
-    integratorKey$,
+    enabled,
+    integratorKey,
     calls,
     handles,
     setResponse: (response) => {
@@ -430,30 +431,31 @@ describe("widgetBridgeInterceptor", () => {
   });
 
   it("follows the feature flag and the active integrator", async () => {
-    const { http, httpMock, enabled$, integratorKey$, calls, handles } = setup();
+    const { http, httpMock, enabled, integratorKey, calls, handles } = setup();
     const url = bridged();
 
-    enabled$.next(false);
+    enabled.set(false);
     const blocked = firstValueFrom(http.get(url));
     httpMock.expectOne(url).flush({ via: "proxy" });
     await expect(blocked).resolves.toEqual({ via: "proxy" });
 
-    enabled$.next(true);
+    enabled.set(true);
     httpMock.expectNone(url);
     await expect(firstValueFrom(http.get(url))).resolves.toEqual({ ok: true });
     expect(at(calls, 0).publishableKey).toBe("pk_general");
 
-    integratorKey$.next("safe");
+    integratorKey.set("safe");
     await expect(firstValueFrom(http.get(url))).resolves.toEqual({ ok: true });
     expect(at(calls, 1).publishableKey).toBe("pk_safe");
     expect(at(handles, 0).disconnect).toHaveBeenCalled();
 
-    integratorKey$.next("missing");
+    integratorKey.set("missing");
     httpMock.expectNone(url);
     const missing = await capture(http.get(url));
     expect(missing.status).toBe(0);
 
-    enabled$.next(false);
+    enabled.set(false);
+    await Promise.resolve();
     expect(at(handles, 1).disconnect).toHaveBeenCalled();
     const restored = firstValueFrom(http.get(url));
     httpMock.expectOne(url).flush({ via: "proxy" });

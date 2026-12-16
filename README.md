@@ -27,8 +27,12 @@ bundler drop the entry points a host does not import.
 ## Angular
 
 ```ts
+import { signal } from "@angular/core";
 import { provideHttpClient, withInterceptors } from "@angular/common/http";
 import { provideWidgetBridge, widgetBridgeInterceptor } from "@1inch/widgets/angular";
+
+const enabled = signal(true);
+const integratorKey = signal("dapp");
 
 bootstrapApplication(AppComponent, {
   providers: [
@@ -36,14 +40,23 @@ bootstrapApplication(AppComponent, {
       widgetOrigin: "https://widget.business.1inch.com",
       publishableKeys: { dapp: "pk_...", ledger: "pk_..." },
       upstreamPrefix: "https://proxy.example.com/v2.0",
-      enabled$: bridgeEnabled$,
-      integratorKey$: activeSurface$,
+      enabled,
+      integratorKey,
       getSessionToken: ({ dpopJkt, pow, scopes }) => mintOnYourBackend({ dpopJkt, pow, scopes })
     }),
     provideHttpClient(withInterceptors([widgetBridgeInterceptor]))
   ]
 });
 ```
+
+`enabled` and `integratorKey` are signals the host owns. A server render passes
+constant signals, `signal(false)` and `signal("general")`. Changing
+`integratorKey` reconnects an open bridge. Setting `enabled` to `false`
+disconnects it.
+
+`widgetBridgeInterceptor` still returns an RxJS `Observable`, because that is
+what `HttpClient` requires from an interceptor, and unsubscribing aborts the
+in-flight bridge call. `rxjs` stays an optional peer for that stream only.
 
 Order the interceptor after any GET deduplication and before anything that
 attaches upstream credentials: a bridged request carries no credential of its own.

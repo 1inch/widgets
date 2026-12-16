@@ -5,8 +5,10 @@ import {
   PLATFORM_ID,
   inject,
   makeEnvironmentProviders,
+  untracked,
   type EnvironmentProviders
 } from "@angular/core";
+import { createWatch } from "@angular/core/primitives/signals";
 
 import { WidgetBridgeClient } from "@1inch/widgets";
 import type { WidgetBridgeFetchInit } from "@1inch/widgets";
@@ -27,7 +29,7 @@ export function provideWidgetBridge(config: WidgetBridgeConfig): EnvironmentProv
  * Angular adapter over the framework-free {@link WidgetBridgeClient}.
  *
  * This service owns only the Angular half: it injects the config and platform,
- * feeds the two observables into the client, and disposes on injector destroy.
+ * feeds the two signals into the client, and disposes on injector destroy.
  * The connection lifecycle itself lives in `@1inch/widgets/core`, so React and
  * any later adapter share one implementation rather than a copy.
  *
@@ -52,25 +54,53 @@ export class WidgetBridgeManagerService {
 
   constructor() {
     if (!this.isBrowser) return;
-    const enabledSub = this.config.enabled$.subscribe((enabled) => {
-      this.client.setEnabled(enabled);
-    });
-    const keySub = this.config.integratorKey$.subscribe((key) => {
-      this.client.setIntegratorKey(key);
-    });
+    // `effect()` flushes on the render scheduler. A key change during a call has
+    // to land before that call's fetch promise resolves, which is a microtask,
+    // so this watch runs on the microtask queue instead. `run` cannot be called
+    // from inside the signal write that schedules it.
+    const watch = createWatch(
+      () => {
+        this.push();
+      },
+      (scheduled) => {
+        queueMicrotask(() => scheduled.run());
+      },
+      // Same policy as effect(): a signal write while the watch runs must not throw.
+      true
+    );
+    watch.run();
     this.destroyRef.onDestroy(() => {
-      enabledSub.unsubscribe();
-      keySub.unsubscribe();
+      watch.destroy();
       this.client.dispose();
     });
   }
 
   /** True when a browser request should be taken off the normal HttpClient chain. */
   intercepts(url: string): boolean {
+    this.pushUntracked();
     return this.client.intercepts(url);
   }
 
   fetch(path: string, init?: WidgetBridgeFetchInit): Promise<Response> {
+    this.pushUntracked();
     return this.client.fetch(path, init);
+  }
+
+  /** Copies the host signals into the client. Enabled first, then the integrator. */
+  private push(): void {
+    this.client.setEnabled(this.config.enabled());
+    this.client.setIntegratorKey(this.config.integratorKey());
+  }
+
+  /**
+   * Same copy as {@link push}, outside any reactive context. A request in the
+   * same turn as a signal write reads the new value here, without waiting for
+   * the microtask watch, and without subscribing the caller's effect to it.
+   */
+  private pushUntracked(): void {
+    if (!this.isBrowser) return;
+    untracked(() => {
+      this.push();
+    });
   }
 }

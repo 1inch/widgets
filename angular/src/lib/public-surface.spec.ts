@@ -1,3 +1,5 @@
+import type { Signal } from "@angular/core";
+
 import * as angular from "../index";
 import type {
   WidgetBridgeConfig,
@@ -49,4 +51,25 @@ const typeSurface = null as unknown as
 
 it("re-exports the framework-free types a host already imports", () => {
   expect(typeSurface).toBeNull();
+});
+
+/**
+ * `enabled` and `integratorKey` are signals. The observable field names are not
+ * part of the config, so a host cannot pass `enabled$` and still typecheck.
+ */
+type ConfigSignals =
+  WidgetBridgeConfig["enabled"] extends Signal<boolean>
+    ? WidgetBridgeConfig["integratorKey"] extends Signal<string>
+      ? "enabled$" extends keyof WidgetBridgeConfig
+        ? never
+        : "integratorKey$" extends keyof WidgetBridgeConfig
+          ? never
+          : true
+      : never
+    : never;
+
+const configSignals: ConfigSignals = true;
+
+it("takes enabled and integratorKey as signals", () => {
+  expect(configSignals).toBe(true);
 });

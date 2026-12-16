@@ -1,6 +1,5 @@
-import { EnvironmentInjector, createEnvironmentInjector } from "@angular/core";
+import { EnvironmentInjector, computed, createEnvironmentInjector, signal, type WritableSignal } from "@angular/core";
 import { TestBed } from "@angular/core/testing";
-import { BehaviorSubject } from "rxjs";
 
 import {
   WIDGET_BRIDGE_CONFIG,
@@ -98,29 +97,34 @@ function installWidget(options?: {
   return { connect, handles };
 }
 
+/** The bridge applies a signal write on a microtask, after the write returns. */
+function flushBridgeWatch(): Promise<void> {
+  return Promise.resolve();
+}
+
 function setup(partial?: Partial<WidgetBridgeConfig>): {
   service: WidgetBridgeManagerService;
-  enabled$: BehaviorSubject<boolean>;
-  integratorKey$: BehaviorSubject<string>;
+  enabled: WritableSignal<boolean>;
+  integratorKey: WritableSignal<string>;
   config: WidgetBridgeConfig;
 } {
-  const enabled$ = new BehaviorSubject(true);
-  const integratorKey$ = new BehaviorSubject("general");
+  const enabled = signal(true);
+  const integratorKey = signal("general");
   const config: WidgetBridgeConfig = {
     widgetOrigin: ORIGIN,
     publishableKeys: KEYS,
     upstreamPrefix: "https://proxy-app.1inch.com/v2.0",
     ...partial,
-    enabled$: partial?.enabled$ ?? enabled$,
-    integratorKey$: partial?.integratorKey$ ?? integratorKey$
+    enabled: partial?.enabled ?? enabled,
+    integratorKey: partial?.integratorKey ?? integratorKey
   };
   TestBed.configureTestingModule({
     providers: [provideWidgetBridge(config)]
   });
   return {
     service: TestBed.inject(WidgetBridgeManagerService),
-    enabled$,
-    integratorKey$,
+    enabled,
+    integratorKey,
     config
   };
 }
@@ -178,24 +182,26 @@ describe("WidgetBridgeManagerService", () => {
 
   it("reconnects when the integrator changes and stays lazy until the next request when the flag is off", async () => {
     const widget = installWidget();
-    const { service, enabled$, integratorKey$ } = setup();
+    const { service, enabled, integratorKey } = setup();
     await service.fetch("/swap");
 
-    integratorKey$.next("general");
+    integratorKey.set("general");
     expect(widget.connect).toHaveBeenCalledTimes(1);
 
-    integratorKey$.next("acme");
+    integratorKey.set("acme");
     await waitFor(() => widget.handles.length === 2);
     expect(at(widget.handles, 0).disconnect).toHaveBeenCalled();
     expect(at(widget.handles, 1).publishableKey).toBe("pk_acme");
 
-    enabled$.next(false);
+    enabled.set(false);
+    await flushBridgeWatch();
     expect(at(widget.handles, 1).disconnect).toHaveBeenCalled();
-    integratorKey$.next("ledger");
+    integratorKey.set("ledger");
+    await flushBridgeWatch();
     expect(widget.handles).toHaveLength(2);
     await expect(service.fetch("/swap")).rejects.toThrow(/disabled/);
 
-    enabled$.next(true);
+    enabled.set(true);
     expect(widget.handles).toHaveLength(2);
     await expect(service.fetch("/swap").then((response) => response.text())).resolves.toBe("ledger");
     expect(at(widget.handles, 2).publishableKey).toBe("pk_ledger");
@@ -203,11 +209,11 @@ describe("WidgetBridgeManagerService", () => {
 
   it("does not send a request that started before the handshake on the previous integrator", async () => {
     const widget = installWidget({ deferReady: true });
-    const { service, integratorKey$ } = setup();
+    const { service, integratorKey } = setup();
     const pending = service.fetch("/swap").then((response) => response.text());
 
     await waitFor(() => widget.handles.length === 1);
-    integratorKey$.next("ledger");
+    integratorKey.set("ledger");
     await waitFor(() => widget.handles.length === 2);
 
     at(widget.handles, 0).resolveReady();
@@ -235,11 +241,12 @@ describe("WidgetBridgeManagerService", () => {
           });
         })
     });
-    const { service, integratorKey$ } = setup();
+    const { service, integratorKey } = setup();
     const pending = service.fetch("/swap").then((response) => response.text());
 
     await waitFor(() => gates.length === 1);
-    integratorKey$.next("acme");
+    integratorKey.set("acme");
+    await flushBridgeWatch();
     expect(at(gates, 0).signal.aborted).toBe(true);
     at(gates, 0).resolve("stale");
     await waitFor(() => gates.length === 2);
@@ -265,12 +272,12 @@ describe("WidgetBridgeManagerService", () => {
           signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         })
     });
-    const { service, integratorKey$ } = setup();
+    const { service, integratorKey } = setup();
     const first = service.fetch("/swap").then((response) => response.text());
     const second = service.fetch("/quote").then((response) => response.text());
 
     await waitFor(() => gates.length === 2);
-    integratorKey$.next("safe");
+    integratorKey.set("safe");
     await waitFor(() => gates.length === 4);
 
     expect(at(gates, 0).signal.aborted).toBe(true);
@@ -284,10 +291,10 @@ describe("WidgetBridgeManagerService", () => {
   });
 
   it("stops retrying when the integrator keeps changing", async () => {
-    const { service, integratorKey$ } = setup();
+    const { service, integratorKey } = setup();
     installWidget({
       fetch: () => {
-        integratorKey$.next(integratorKey$.value === "general" ? "ledger" : "general");
+        integratorKey.set(integratorKey() === "general" ? "ledger" : "general");
         return Promise.resolve(new Response("x"));
       }
     });
@@ -297,12 +304,12 @@ describe("WidgetBridgeManagerService", () => {
 
   it("fails closed when the flag is on but the integrator has no publishable key", async () => {
     const widget = installWidget();
-    const { service, integratorKey$ } = setup();
+    const { service, integratorKey } = setup();
 
-    integratorKey$.next("");
+    integratorKey.set("");
     await expect(service.fetch("/swap")).rejects.toThrow(/no active integrator/);
 
-    integratorKey$.next("unknown");
+    integratorKey.set("unknown");
     await expect(service.fetch("/swap")).rejects.toThrow(/no publishable key for "unknown"/);
     expect(widget.connect).not.toHaveBeenCalled();
   });
@@ -317,11 +324,11 @@ describe("WidgetBridgeManagerService", () => {
           signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         })
     });
-    const { service, enabled$ } = setup();
+    const { service, enabled } = setup();
     const pending = service.fetch("/swap");
 
     await waitFor(() => gates.length === 1);
-    enabled$.next(false);
+    enabled.set(false);
 
     await expect(pending).rejects.toThrow(/disabled/);
     expect(at(widget.handles, 0).disconnect).toHaveBeenCalled();
@@ -561,10 +568,19 @@ describe("WidgetBridgeManagerService", () => {
     expect(at(widget.handles, 1).publishableKey).toBe("pk_general");
   });
 
-  it("disconnects and drops host subscriptions when the injector is destroyed", async () => {
+  it("disconnects and stops reading host signals when the injector is destroyed", async () => {
     const widget = installWidget();
-    const enabled$ = new BehaviorSubject(true);
-    const integratorKey$ = new BehaviorSubject("general");
+    const enabledSource = signal(true);
+    const keySource = signal("general");
+    const reads = { enabled: 0, key: 0 };
+    const enabled = computed(() => {
+      reads.enabled += 1;
+      return enabledSource();
+    });
+    const integratorKey = computed(() => {
+      reads.key += 1;
+      return keySource();
+    });
     TestBed.configureTestingModule({});
     const injector = createEnvironmentInjector(
       [
@@ -572,8 +588,8 @@ describe("WidgetBridgeManagerService", () => {
           widgetOrigin: ORIGIN,
           publishableKeys: KEYS,
           upstreamPrefix: "https://proxy-app.1inch.com/v2.0",
-          enabled$,
-          integratorKey$
+          enabled,
+          integratorKey
         })
       ],
       TestBed.inject(EnvironmentInjector)
@@ -582,21 +598,23 @@ describe("WidgetBridgeManagerService", () => {
 
     await expect(service.fetch("/swap").then((response) => response.text())).resolves.toBe("general");
     expect(widget.connect).toHaveBeenCalledTimes(1);
-    expect(enabled$.observed).toBe(true);
-    expect(integratorKey$.observed).toBe(true);
+    expect(reads.enabled).toBeGreaterThan(0);
+    expect(reads.key).toBeGreaterThan(0);
+    const readsAfterStart = { ...reads };
 
     injector.destroy();
 
     expect(at(widget.handles, 0).disconnect).toHaveBeenCalledTimes(1);
-    expect(enabled$.observed).toBe(false);
-    expect(integratorKey$.observed).toBe(false);
 
-    integratorKey$.next("acme");
+    keySource.set("acme");
+    enabledSource.set(false);
+    await flushBridgeWatch();
     expect(widget.connect).toHaveBeenCalledTimes(1);
+    expect(reads).toEqual(readsAfterStart);
   });
 
   it("matches the configured prefix and ignores the feature when it is off", () => {
-    const { service, enabled$ } = setup();
+    const { service, enabled } = setup();
 
     expect(service.intercepts("https://proxy-app.1inch.com/v2.0/swap/v6.0/1/quote?src=1")).toBe(true);
     expect(service.intercepts("https://proxy-app.1inch.com/v2.0")).toBe(true);
@@ -604,7 +622,7 @@ describe("WidgetBridgeManagerService", () => {
     expect(service.intercepts("https://example.com/v2.0/swap")).toBe(false);
     expect(service.intercepts("/swap")).toBe(false);
 
-    enabled$.next(false);
+    enabled.set(false);
     expect(service.intercepts("https://proxy-app.1inch.com/v2.0/swap")).toBe(false);
   });
 });

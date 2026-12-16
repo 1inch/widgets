@@ -1,0 +1,106 @@
+{
+  "name": "@1inch/widgets",
+  "version": "0.1.0",
+  "description": "1inch Business widget bridge: framework-free core plus one adapter per framework.",
+  "license": "MIT",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "@1inch:registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/1inch/widgets.git"
+  },
+  "homepage": "https://github.com/1inch/widgets#readme",
+  "bugs": {
+    "url": "https://github.com/1inch/widgets/issues"
+  },
+  "sideEffects": false,
+  "files": [
+    "fesm2022/",
+    "!fesm2022/*.map",
+    "types/",
+    "*.d.ts",
+    "package.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    "./core": {
+      "types": "./types/1inch-widgets.d.ts",
+      "default": "./fesm2022/1inch-widgets.mjs"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "core": [
+        "./types/1inch-widgets.d.ts"
+      ],
+      "angular": [
+        "./types/1inch-widgets-angular.d.ts"
+      ],
+      "react": [
+        "./types/1inch-widgets-react.d.ts"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "ng-packagr -p ng-package.json -c tsconfig.lib.prod.json && cp LICENSE dist/LICENSE && node build/verify-package.mjs dist",
+    "lint": "eslint .",
+    "test": "jest --config jest.config.cjs --ci && node --test tools/release-version.test.mjs"
+  },
+  "peerDependencies": {
+    "@angular/common": "^22.0.0",
+    "@angular/core": "^22.0.0",
+    "react": "^19.3.1",
+    "rxjs": "~7.8.1"
+  },
+  "peerDependenciesMeta": {
+    "@angular/common": {
+      "optional": true
+    },
+    "@angular/core": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "rxjs": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "tslib": "^2.8.1"
+  },
+  "devDependencies": {
+    "@angular/common": "22.2.1",
+    "@angular/compiler": "22.2.1",
+    "@angular/compiler-cli": "22.2.1",
+    "@angular/core": "22.2.1",
+    "@angular/platform-browser": "22.2.1",
+    "@eslint/js": "9.31.0",
+    "@types/jest": "30.0.0",
+    "@types/node": "22.19.3",
+    "@types/react": "19.2.7",
+    "angular-eslint": "22.1.0",
+    "eslint": "9.31.0",
+    "jest": "30.3.0",
+    "jest-environment-jsdom": "30.2.0",
+    "jest-preset-angular": "17.0.0",
+    "ng-packagr": "22.2.4",
+    "prettier": "3.6.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "rxjs": "7.8.1",
+    "ts-jest": "29.4.9",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.67.0",
+    "undici": "8.11.2",
+    "zone.js": "0.16.2"
+  },
+  "packageManager": "pnpm@10.12.1",
+  "engines": {
+    "node": ">=22.14.0"
+  }
+}

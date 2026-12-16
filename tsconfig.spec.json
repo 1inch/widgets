@@ -1,0 +1,32 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "dist/out-tsc",
+    "rootDir": ".",
+    "module": "preserve",
+    "target": "es2022",
+    "types": ["jest", "node"],
+    "moduleResolution": "bundler",
+    "esModuleInterop": true,
+    "isolatedModules": true
+  },
+  "files": ["test-setup.ts"],
+  "include": [
+    "core/src/**/*.test.ts",
+    "core/src/**/*.spec.ts",
+    "angular/src/**/*.test.ts",
+    "angular/src/**/*.spec.ts",
+    "react/src/**/*.test.ts",
+    "react/src/**/*.spec.ts",
+    "react/src/**/*.test.tsx",
+    "react/src/**/*.spec.tsx"
+  ],
+  "angularCompilerOptions": {
+    "extendedDiagnostics": {
+      "checks": {
+        "nullishCoalescingNotNullable": "suppress",
+        "optionalChainNotNullable": "suppress"
+      }
+    }
+  }
+}

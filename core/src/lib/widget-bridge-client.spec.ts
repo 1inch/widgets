@@ -1,8 +1,13 @@
 import { WidgetBridgeClient, type WidgetBridgeClientOptions } from "./widget-bridge-client";
+import type { WidgetBridgeGetSessionToken } from "./widget-bridge-session";
 
 const ORIGIN = "https://widget.example";
 const PREFIX = "https://proxy.example/v2.0";
 const KEYS = { general: "pk_general", ledger: "pk_ledger" };
+
+interface ConnectOptions {
+  auth: { publishableKey: string; getSessionToken?: WidgetBridgeGetSessionToken };
+}
 
 interface HandleDouble {
   publishableKey: string;
@@ -12,13 +17,13 @@ interface HandleDouble {
 }
 
 function installWidget(options?: { deferReady?: boolean }): {
-  connect: jest.Mock<HandleDouble, [{ auth: { publishableKey: string } }]>;
+  connect: jest.Mock<HandleDouble, [ConnectOptions]>;
   handles: HandleDouble[];
   resolveReady: (index: number) => void;
 } {
   const handles: HandleDouble[] = [];
   const resolvers: Array<() => void> = [];
-  const connect = jest.fn((connectOptions: { auth: { publishableKey: string } }): HandleDouble => {
+  const connect = jest.fn((connectOptions: ConnectOptions): HandleDouble => {
     let resolve: () => void = () => undefined;
     const ready = options?.deferReady
       ? new Promise<void>((r) => {
@@ -230,7 +235,7 @@ describe("WidgetBridgeClient in-place option updates", () => {
     expect(widget.handles[0]?.publishableKey).toBe("pk_replaced");
   });
 
-  it("uses a replaced session hook on the next connect options", async () => {
+  it("hands the loader a delegating session hook rather than the host's closure", async () => {
     const widget = installWidget();
     const client = ready(createClient());
     const hook = jest.fn(() => Promise.resolve("token"));
@@ -238,9 +243,111 @@ describe("WidgetBridgeClient in-place option updates", () => {
     client.setSessionTokenHook(hook);
     await client.connect();
 
-    expect(widget.connect.mock.calls[0]?.[0].auth).toEqual(
-      expect.objectContaining({ publishableKey: "pk_general", getSessionToken: hook })
-    );
+    const handed = widget.connect.mock.calls[0]?.[0].auth.getSessionToken;
+    expect(handed).toEqual(expect.any(Function));
+    expect(handed).not.toBe(hook);
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("token");
+    expect(hook).toHaveBeenCalledWith({ dpopJkt: "jkt" });
+  });
+
+  it("omits the session hook entirely for a no-backend integrator", async () => {
+    const widget = installWidget();
+    const client = ready(createClient());
+
+    await client.connect();
+
+    expect(widget.connect.mock.calls[0]?.[0].auth).not.toHaveProperty("getSessionToken");
+  });
+
+  it("reaches a replaced hook through the open connection without reconnecting", async () => {
+    const widget = installWidget();
+    const first = jest.fn(() => Promise.resolve("token-1"));
+    const second = jest.fn(() => Promise.resolve("token-2"));
+    const client = ready(createClient({ getSessionToken: first }));
+    await client.connect();
+
+    const handed = widget.connect.mock.calls[0]?.[0].auth.getSessionToken;
+    expect(await handed?.({ dpopJkt: "jkt" })).toBe("token-1");
+
+    client.setSessionTokenHook(second);
+
+    // The iframe keeps the one function it was given; only its target moved.
+    expect(widget.connect).toHaveBeenCalledTimes(1);
+    expect(widget.handles).toHaveLength(1);
+    expect(widget.handles[0]?.disconnect).not.toHaveBeenCalled();
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("token-2");
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  it("reconnects when a hook is added to a no-backend connection", async () => {
+    const widget = installWidget();
+    const client = ready(createClient());
+    await client.connect();
+    expect(widget.connect.mock.calls[0]?.[0].auth).not.toHaveProperty("getSessionToken");
+
+    const hook = jest.fn(() => Promise.resolve("token"));
+    client.setSessionTokenHook(hook);
+    await tick();
+
+    expect(widget.handles).toHaveLength(2);
+    expect(widget.handles[0]?.disconnect).toHaveBeenCalled();
+    const handed = widget.connect.mock.calls[1]?.[0].auth.getSessionToken;
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("token");
+    expect(hook).toHaveBeenCalledTimes(1);
+  });
+
+  it("reconnects when the hook is removed, and the stale delegate stops minting", async () => {
+    const widget = installWidget();
+    const hook = jest.fn(() => Promise.resolve("token"));
+    const client = ready(createClient({ getSessionToken: hook }));
+    await client.connect();
+    const stale = widget.connect.mock.calls[0]?.[0].auth.getSessionToken;
+
+    client.setSessionTokenHook(undefined);
+    await tick();
+
+    expect(widget.handles).toHaveLength(2);
+    expect(widget.handles[0]?.disconnect).toHaveBeenCalled();
+    expect(widget.connect.mock.calls[1]?.[0].auth).not.toHaveProperty("getSessionToken");
+    // A handle that outlived the transition cannot mint with a hook nobody owns.
+    await expect(stale?.({ dpopJkt: "jkt" })).rejects.toThrow(/no session token hook/);
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("stays lazy on a mode change while no connection exists", async () => {
+    const widget = installWidget();
+    const client = ready(createClient());
+
+    client.setSessionTokenHook(() => Promise.resolve("token"));
+    await tick();
+
+    expect(widget.connect).not.toHaveBeenCalled();
+    await client.connect();
+    expect(widget.connect.mock.calls[0]?.[0].auth.getSessionToken).toEqual(expect.any(Function));
+  });
+
+  it("stays lazy on a mode change while the bridge is disabled", async () => {
+    const widget = installWidget();
+    const client = createClient({ getSessionToken: () => Promise.resolve("token") });
+    client.setIntegratorKey("general");
+
+    client.setSessionTokenHook(undefined);
+    await tick();
+
+    expect(widget.connect).not.toHaveBeenCalled();
+  });
+
+  it("ignores a mode change after disposal", async () => {
+    const widget = installWidget();
+    const client = ready(createClient());
+    await client.connect();
+    client.dispose();
+
+    client.setSessionTokenHook(() => Promise.resolve("token"));
+    await tick();
+
+    expect(widget.connect).toHaveBeenCalledTimes(1);
   });
 });
 

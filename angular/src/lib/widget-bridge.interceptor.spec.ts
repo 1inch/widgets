@@ -19,7 +19,8 @@ import {
   provideWidgetBridge,
   widgetBridgeInterceptor,
   type WidgetBridgeConfig,
-  type WidgetBridgeFetchInit
+  type WidgetBridgeFetchInit,
+  type WidgetBridgeGetSessionToken
 } from "../index";
 
 const ORIGIN = "https://widget.business.1inch.com";
@@ -38,6 +39,11 @@ interface HandleDouble {
   disconnect: jest.Mock<void, []>;
 }
 
+interface ConnectOptions {
+  widgetOrigin: string;
+  auth: { publishableKey: string; getSessionToken?: WidgetBridgeGetSessionToken };
+}
+
 interface Harness {
   http: HttpClient;
   httpMock: HttpTestingController;
@@ -45,6 +51,9 @@ interface Harness {
   integratorKey: WritableSignal<string>;
   calls: RecordedCall[];
   handles: HandleDouble[];
+  options: ConnectOptions[];
+  /** Replaces what the config's `getSessionToken` getter returns, as a live host would. */
+  setSessionHook: (hook: WidgetBridgeGetSessionToken | undefined) => void;
   setResponse: (response: Response | (() => Promise<Response>)) => void;
 }
 
@@ -68,15 +77,20 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
 function setup(partial?: Partial<WidgetBridgeConfig>): Harness {
   const enabled = signal(true);
   const integratorKey = signal("general");
+  // A host that derives the hook from its own state: the getter reads a signal,
+  // so the manager's effect tracks it the way it tracks the other two.
+  const sessionHook = signal<WidgetBridgeGetSessionToken | undefined>(partial?.getSessionToken);
   const calls: RecordedCall[] = [];
   const handles: HandleDouble[] = [];
+  const options: ConnectOptions[] = [];
   let respond: () => Promise<Response> = () => Promise.resolve(jsonResponse({ ok: true }));
 
-  const connect = jest.fn((options: { widgetOrigin: string; auth: { publishableKey: string } }): HandleDouble => {
+  const connect = jest.fn((connectOptions: ConnectOptions): HandleDouble => {
+    options.push(connectOptions);
     const handle: HandleDouble = {
-      publishableKey: options.auth.publishableKey,
+      publishableKey: connectOptions.auth.publishableKey,
       fetch: jest.fn((path: string, init?: WidgetBridgeFetchInit) => {
-        calls.push({ path, init, publishableKey: options.auth.publishableKey });
+        calls.push({ path, init, publishableKey: connectOptions.auth.publishableKey });
         return respond();
       }),
       disconnect: jest.fn()
@@ -96,7 +110,12 @@ function setup(partial?: Partial<WidgetBridgeConfig>): Harness {
     upstreamPrefix: PREFIX,
     ...partial,
     enabled: partial?.enabled ?? enabled,
-    integratorKey: partial?.integratorKey ?? integratorKey
+    integratorKey: partial?.integratorKey ?? integratorKey,
+    // After the spread so a live getter always wins: the manager reads this on
+    // every push, which is what lets a hook set later reach the iframe.
+    get getSessionToken(): WidgetBridgeGetSessionToken | undefined {
+      return sessionHook();
+    }
   };
   TestBed.configureTestingModule({
     providers: [
@@ -114,6 +133,11 @@ function setup(partial?: Partial<WidgetBridgeConfig>): Harness {
     integratorKey,
     calls,
     handles,
+    options,
+    setSessionHook: (hook) => {
+      sessionHook.set(hook);
+      TestBed.tick();
+    },
     setResponse: (response) => {
       respond = typeof response === "function" ? response : () => Promise.resolve(response);
     }
@@ -470,6 +494,74 @@ describe("widgetBridgeInterceptor", () => {
 
     expect(at(calls, 0).path).toBe("/");
     expect(at(calls, 1).path).toBe("/");
+  });
+
+  it("passes a delegating session hook to the loader and omits it with no backend", async () => {
+    const { http, options } = setup();
+
+    await firstValueFrom(http.get(bridged()));
+
+    expect(at(options, 0).auth).toEqual({ publishableKey: "pk_general" });
+    expect(at(options, 0).auth).not.toHaveProperty("getSessionToken");
+  });
+
+  it("reaches a hook set after the connection opened without reconnecting", async () => {
+    const { http, options, handles, setSessionHook } = setup();
+    const first = jest.fn(() => Promise.resolve("token-1"));
+    const second = jest.fn(() => Promise.resolve("token-2"));
+    setSessionHook(first);
+
+    await firstValueFrom(http.get(bridged()));
+    const handed = at(options, 0).auth.getSessionToken;
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("token-1");
+
+    setSessionHook(second);
+    await waitFor(() => handles.length === 1);
+
+    // One handshake: the replacement travels through the same function.
+    expect(options).toHaveLength(1);
+    expect(at(handles, 0).disconnect).not.toHaveBeenCalled();
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("token-2");
+  });
+
+  it("reconnects when the hook appears or disappears, leaving the transport alone", async () => {
+    const { http, httpMock, options, handles, setSessionHook } = setup();
+
+    await firstValueFrom(http.get(bridged()));
+    expect(at(options, 0).auth).not.toHaveProperty("getSessionToken");
+
+    const hook = jest.fn(() => Promise.resolve("token"));
+    setSessionHook(hook);
+    await waitFor(() => handles.length === 2);
+
+    expect(at(handles, 0).disconnect).toHaveBeenCalled();
+    await expect(at(options, 1).auth.getSessionToken?.({ dpopJkt: "jkt" })).resolves.toBe("token");
+
+    // The next call still goes over the same bridge, with no host traffic.
+    await expect(firstValueFrom(http.get(bridged()))).resolves.toEqual({ ok: true });
+    httpMock.expectNone(bridged());
+    expect(at(options, 1).widgetOrigin).toBe(ORIGIN);
+
+    setSessionHook(undefined);
+    await waitFor(() => handles.length === 3);
+    expect(at(handles, 1).disconnect).toHaveBeenCalled();
+    expect(at(options, 2).auth).not.toHaveProperty("getSessionToken");
+  });
+
+  it("keeps a 401 body on the error path and does not retry it in the adapter", async () => {
+    const { http, httpMock, setResponse, setSessionHook, options } = setup();
+    const hook = jest.fn(() => Promise.resolve("token"));
+    setSessionHook(hook);
+    setResponse(jsonResponse({ code: "WIDGET_SESSION_REVOKED" }, 401));
+
+    const unauthorized = await capture(http.get(bridged()));
+
+    // The iframe owns refresh and retry; the adapter only reports what came back.
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.error).toEqual({ code: "WIDGET_SESSION_REVOKED" });
+    expect(hook).not.toHaveBeenCalled();
+    expect(options).toHaveLength(1);
+    httpMock.expectNone(bridged());
   });
 });
 

@@ -396,4 +396,110 @@ describe("useBridgedFetch", () => {
     expect(identities.length).toBeGreaterThan(1);
     expect(new Set(identities).size).toBe(1);
   });
+
+  it("mints through the latest getSessionToken after the host re-renders", async () => {
+    const widget = installWidget();
+    const minted: string[] = [];
+
+    function Probe(): ReactNode {
+      useWidgetBridge();
+      return null;
+    }
+
+    const tree = (tick: number): ReactNode =>
+      createElement(
+        WidgetBridgeProvider,
+        {
+          ...baseProps(),
+          getSessionToken: () => {
+            minted.push(`token-${tick}`);
+            return Promise.resolve(`token-${tick}`);
+          }
+        },
+        createElement(Probe)
+      );
+
+    await render(tree(0));
+    await flush();
+
+    const handed = widget.connect.mock.calls[0]?.[0].auth.getSessionToken;
+    expect(handed).toEqual(expect.any(Function));
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("token-0");
+
+    // A new inline arrow on the next render is the normal React shape. The
+    // iframe keeps calling the one function it was given, which now resolves
+    // through the new closure: a proactive or 401 refresh never mints with the
+    // closure captured at connect time.
+    await render(tree(1));
+    await flush();
+
+    expect(widget.connect).toHaveBeenCalledTimes(1);
+    expect(widget.handles[0]?.disconnect).not.toHaveBeenCalled();
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("token-1");
+    expect(minted).toEqual(["token-0", "token-1"]);
+  });
+
+  it("reconnects when getSessionToken appears or disappears", async () => {
+    const widget = installWidget();
+
+    function Probe(): ReactNode {
+      useWidgetBridge();
+      return null;
+    }
+
+    const tree = (withHook: boolean): ReactNode =>
+      createElement(
+        WidgetBridgeProvider,
+        {
+          ...baseProps(),
+          ...(withHook ? { getSessionToken: () => Promise.resolve("token") } : {})
+        },
+        createElement(Probe)
+      );
+
+    await render(tree(false));
+    await flush();
+    expect(widget.handles).toHaveLength(1);
+    expect(widget.connect.mock.calls[0]?.[0].auth).not.toHaveProperty("getSessionToken");
+
+    // Adding a hook changes the session mode the iframe was connected in, so the
+    // bridge reconnects rather than leaving a no-backend iframe in place.
+    await render(tree(true));
+    await flush();
+    expect(widget.handles).toHaveLength(2);
+    expect(widget.handles[0]?.disconnect).toHaveBeenCalled();
+    expect(widget.connect.mock.calls[1]?.[0].widgetOrigin).toBe(ORIGIN);
+    await expect(widget.connect.mock.calls[1]?.[0].auth.getSessionToken?.({ dpopJkt: "jkt" })).resolves.toBe("token");
+
+    await render(tree(false));
+    await flush();
+    expect(widget.handles).toHaveLength(3);
+    expect(widget.handles[1]?.disconnect).toHaveBeenCalled();
+    expect(widget.connect.mock.calls[2]?.[0].auth).not.toHaveProperty("getSessionToken");
+  });
+
+  it("hands a 401 back to the caller unchanged", async () => {
+    const widget = installWidget();
+    let seen: ReturnType<typeof useWidgetBridge> | null = null;
+
+    function Probe(): ReactNode {
+      seen = useWidgetBridge();
+      return null;
+    }
+
+    await render(createElement(WidgetBridgeProvider, baseProps(), createElement(Probe)));
+    await flush();
+
+    const unauthorized = new Response(JSON.stringify({ code: "WIDGET_SESSION_REVOKED" }), { status: 401 });
+    widget.handles[0]?.fetch.mockResolvedValueOnce(unauthorized);
+
+    await act(async () => {
+      const response = await seen?.fetch("/swap");
+      // The iframe owns refresh and retry. The adapter neither retries nor
+      // rewrites the response, so a caller sees exactly what the gateway sent.
+      expect(response).toBe(unauthorized);
+      expect(response?.status).toBe(401);
+    });
+    expect(widget.handles[0]?.fetch).toHaveBeenCalledTimes(1);
+  });
 });

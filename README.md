@@ -55,6 +55,11 @@ signals immediately. An effect applies a change while nothing is in flight:
 changing `integratorKey` reconnects an open bridge, and setting `enabled` to
 `false` disconnects it.
 
+`getSessionToken` is read again on every bridge call, so a hook that returns a
+new closure reaches the open iframe without a reconnect. Adding or removing the
+hook changes the session mode the iframe connected in, so the bridge reconnects
+once when it appears or disappears.
+
 `widgetBridgeInterceptor` still returns an RxJS `Observable`, because that is
 what `HttpClient` requires from an interceptor, and unsubscribing aborts the
 in-flight bridge call. `rxjs` stays an optional peer for that stream only.
@@ -89,6 +94,10 @@ function Swaps() {
 Changing `integratorKey` reconnects with the new key. With `enabled={false}` the
 provider disconnects: `useBridgedFetch` sends every URL to plain `fetch`, and
 `useWidgetBridgeFetch` rejects with `Widget bridge is disabled.`
+
+A `getSessionToken` prop is pushed into the running client on every render, so a
+new inline arrow is what the next session mint calls. Adding or removing the prop
+reconnects once, because the iframe's session mode changed.
 
 ## What this package does not carry
 

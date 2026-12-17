@@ -94,6 +94,18 @@ export class WidgetBridgeClient {
   private manualDisconnects = 0;
   private publishableKeys: Readonly<Record<string, string>>;
   private sessionTokenHook: WidgetBridgeGetSessionToken | undefined;
+  /**
+   * The one function the loader is ever handed. It looks the hook up at call
+   * time, so a proactive refresh or a 401 retry after {@link setSessionTokenHook}
+   * mints with the current closure rather than the one captured at connect time.
+   */
+  private readonly sessionTokenDelegate: WidgetBridgeGetSessionToken = (request) => {
+    const hook = this.sessionTokenHook;
+    if (!hook) {
+      return Promise.reject(new Error("Widget bridge has no session token hook for the active integrator."));
+    }
+    return hook(request);
+  };
 
   constructor(private readonly options: WidgetBridgeClientOptions) {
     this.publishableKeys = options.publishableKeys;
@@ -117,9 +129,25 @@ export class WidgetBridgeClient {
     this.publishableKeys = publishableKeys;
   }
 
-  /** Replaces the session hook in place, for the same reason as {@link setPublishableKeys}. */
+  /**
+   * Replaces the session hook in place, for the same reason as
+   * {@link setPublishableKeys}.
+   *
+   * A swapped hook reaches the iframe without a reconnect, because the loader
+   * was handed {@link sessionTokenDelegate} and that reads the hook at call
+   * time. Adding or removing the hook is a different matter: it changes the
+   * mode the loader was connected in — backend-minted sessions versus none — so
+   * an open bridge reconnects, the same way an integrator change does.
+   */
   setSessionTokenHook(getSessionToken: WidgetBridgeGetSessionToken | undefined): void {
+    const modeChanged = (this.sessionTokenHook !== undefined) !== (getSessionToken !== undefined);
     this.sessionTokenHook = getSessionToken;
+    if (!modeChanged || !this.enabled) return;
+    if (!this.connection && !this.opening) return;
+    const key = this.integratorKey;
+    if (!key) return;
+    this.dropConnection();
+    void this.connectionFor(key).catch(() => undefined);
   }
 
   /** True when a browser request should be taken off the normal HTTP chain. */
@@ -409,7 +437,11 @@ export class WidgetBridgeClient {
 
   private connectOptions(publishableKey: string): WidgetBridgeConnectOptions {
     const auth: WidgetBridgeConnectOptions["auth"] = { publishableKey };
-    if (this.sessionTokenHook) auth.getSessionToken = this.sessionTokenHook;
+    // The loader decides its session mode from the presence of this field, so a
+    // no-backend integrator must keep getting no field at all. When there is a
+    // hook, hand over the delegate rather than the hook itself: the delegate is
+    // stable for the client's lifetime and reads the current hook on every call.
+    if (this.sessionTokenHook) auth.getSessionToken = this.sessionTokenDelegate;
     return { widgetOrigin: this.widgetOrigin(), auth };
   }
 

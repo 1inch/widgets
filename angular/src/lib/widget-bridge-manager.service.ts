@@ -83,6 +83,11 @@ export class WidgetBridgeManagerService {
   private push(): void {
     this.client.setEnabled(this.config.enabled());
     this.client.setIntegratorKey(this.config.integratorKey());
+    // Read on every push rather than only in the constructor, so a host whose
+    // `getSessionToken` is a getter over its own state hands the bridge the
+    // current closure. The client turns that into a reconnect only when the
+    // hook appears or disappears; a replacement reaches the open iframe as is.
+    this.client.setSessionTokenHook(this.config.getSessionToken);
   }
 
   /**

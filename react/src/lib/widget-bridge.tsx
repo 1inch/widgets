@@ -94,6 +94,11 @@ export function WidgetBridgeProvider(props: WidgetBridgeProviderProps): ReactNod
     client.setSessionTokenHook(props.getSessionToken);
   });
 
+  // Presence, not identity: a new inline arrow is the normal React shape and
+  // must not reconnect, but gaining or losing the hook changes the iframe's
+  // session mode, so the handshake below has to run again.
+  const hasSessionHook = props.getSessionToken !== undefined;
+
   useEffect(() => {
     // StrictMode's simulated remount re-runs this effect with the client the
     // previous cleanup disposed. Replace it rather than use a dead one.
@@ -131,7 +136,7 @@ export function WidgetBridgeProvider(props: WidgetBridgeProviderProps): ReactNod
     return () => {
       active = false;
     };
-  }, [client, enabled, integratorKey, isBrowser]);
+  }, [client, enabled, integratorKey, isBrowser, hasSessionHook]);
 
   const connect = useCallback(() => {
     setError(null);

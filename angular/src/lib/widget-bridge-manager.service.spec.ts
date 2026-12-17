@@ -177,7 +177,42 @@ describe("WidgetBridgeManagerService", () => {
 
     await service.fetch("/swap");
 
-    expect(at(widget.connect.mock.calls, 0)[0].auth.getSessionToken).toBe(getSessionToken);
+    // The loader gets a stable delegate rather than the host's closure, so a
+    // later hook replacement reaches an open iframe without a reconnect.
+    const handed = at(widget.connect.mock.calls, 0)[0].auth.getSessionToken;
+    expect(handed).toEqual(expect.any(Function));
+    expect(handed).not.toBe(getSessionToken);
+    await expect(handed?.({ dpopJkt: "jkt" })).resolves.toBe("session-token");
+    expect(getSessionToken).toHaveBeenCalledWith({ dpopJkt: "jkt" });
+  });
+
+  it("reconnects when the config gains or loses its session hook, and keeps one transport otherwise", async () => {
+    const widget = installWidget();
+    const host: { hook: WidgetBridgeGetSessionToken | undefined } = { hook: undefined };
+    const config: WidgetBridgeConfig = {
+      widgetOrigin: ORIGIN,
+      publishableKeys: KEYS,
+      upstreamPrefix: "https://proxy-app.1inch.com/v2.0",
+      enabled: signal(true),
+      integratorKey: signal("general"),
+      // A getter, so the manager's push reads the current value each time, the
+      // way a host deriving the hook from its own state would expose it.
+      get getSessionToken(): WidgetBridgeGetSessionToken | undefined {
+        return host.hook;
+      }
+    };
+    TestBed.configureTestingModule({ providers: [provideWidgetBridge(config)] });
+    const service = TestBed.inject(WidgetBridgeManagerService);
+
+    await service.fetch("/swap");
+    expect(at(widget.connect.mock.calls, 0)[0].auth).not.toHaveProperty("getSessionToken");
+
+    host.hook = jest.fn(() => Promise.resolve("token"));
+    await service.fetch("/quote");
+
+    expect(widget.handles).toHaveLength(2);
+    expect(at(widget.handles, 0).disconnect).toHaveBeenCalled();
+    await expect(at(widget.connect.mock.calls, 1)[0].auth.getSessionToken?.({ dpopJkt: "jkt" })).resolves.toBe("token");
   });
 
   it("reconnects when the integrator changes and stays lazy until the next request when the flag is off", async () => {

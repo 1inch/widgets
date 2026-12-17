@@ -1,6 +1,6 @@
 {
   "name": "@1inch/widgets",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "1inch Business widget bridge: framework-free core plus one adapter per framework.",
   "license": "MIT",
   "publishConfig": {

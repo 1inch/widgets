@@ -243,3 +243,26 @@ describe("WidgetBridgeClient in-place option updates", () => {
     );
   });
 });
+
+describe("WidgetBridgeClient.fetch", () => {
+  it("rejects after 8 attempts when the integrator changes on every call", async () => {
+    const client = ready(createClient());
+    const attempts: string[] = [];
+    let key = "general";
+    const connect = jest.fn((options: { auth: { publishableKey: string } }) => ({
+      publishableKey: options.auth.publishableKey,
+      ready: Promise.resolve(),
+      fetch: jest.fn(() => {
+        attempts.push(key);
+        key = key === "general" ? "ledger" : "general";
+        client.setIntegratorKey(key);
+        return Promise.resolve(new Response("x"));
+      }),
+      disconnect: jest.fn()
+    }));
+    Object.defineProperty(window, "OneInchWidget", { configurable: true, writable: true, value: { connect } });
+
+    await expect(client.fetch("/swap")).rejects.toThrow(/changed too many times/);
+    expect(attempts).toEqual(["general", "ledger", "general", "ledger", "general", "ledger", "general", "ledger"]);
+  });
+});

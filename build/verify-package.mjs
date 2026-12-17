@@ -25,7 +25,11 @@ import { execFileSync } from "node:child_process";
 
 const EXPECTED_SUBPATHS = [".", "./core", "./angular", "./react", "./package.json"];
 
-/** What each entry point is allowed to import from a framework. */
+/**
+ * What each entry point is allowed to import from a framework.
+ * The Angular bundle may import `rxjs` only because `widgetBridgeInterceptor`
+ * returns the `Observable` `HttpClient` requires. The config itself is signals.
+ */
 const ALLOWED_FRAMEWORKS = {
   core: [],
   angular: ["@angular/", "rxjs"],

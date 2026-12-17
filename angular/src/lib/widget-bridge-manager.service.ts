@@ -3,8 +3,10 @@ import {
   DestroyRef,
   Injectable,
   PLATFORM_ID,
+  effect,
   inject,
   makeEnvironmentProviders,
+  untracked,
   type EnvironmentProviders
 } from "@angular/core";
 
@@ -27,7 +29,10 @@ export function provideWidgetBridge(config: WidgetBridgeConfig): EnvironmentProv
  * Angular adapter over the framework-free {@link WidgetBridgeClient}.
  *
  * This service owns only the Angular half: it injects the config and platform,
- * feeds the two observables into the client, and disposes on injector destroy.
+ * feeds the two signals into the client, and disposes on injector destroy.
+ * Every request reads the signals first. An `effect` applies a later change
+ * while nothing is in flight: turning the bridge off drops an open connection,
+ * and a new integrator key reconnects.
  * The connection lifecycle itself lives in `@1inch/widgets/core`, so React and
  * any later adapter share one implementation rather than a copy.
  *
@@ -52,25 +57,44 @@ export class WidgetBridgeManagerService {
 
   constructor() {
     if (!this.isBrowser) return;
-    const enabledSub = this.config.enabled$.subscribe((enabled) => {
-      this.client.setEnabled(enabled);
-    });
-    const keySub = this.config.integratorKey$.subscribe((key) => {
-      this.client.setIntegratorKey(key);
+    // effect() does not run until a later flush. connect() throws while the
+    // client is still disabled, so the current values are applied in this turn.
+    this.push();
+    effect(() => {
+      this.push();
     });
     this.destroyRef.onDestroy(() => {
-      enabledSub.unsubscribe();
-      keySub.unsubscribe();
       this.client.dispose();
     });
   }
 
   /** True when a browser request should be taken off the normal HttpClient chain. */
   intercepts(url: string): boolean {
+    this.pushUntracked();
     return this.client.intercepts(url);
   }
 
   fetch(path: string, init?: WidgetBridgeFetchInit): Promise<Response> {
+    this.pushUntracked();
     return this.client.fetch(path, init);
+  }
+
+  /** Copies the host signals into the client. Enabled first, then the integrator. */
+  private push(): void {
+    this.client.setEnabled(this.config.enabled());
+    this.client.setIntegratorKey(this.config.integratorKey());
+  }
+
+  /**
+   * The correctness path. {@link push} from the effect only reacts while nothing
+   * is in flight, and that effect's first run is deferred, so a request reads
+   * the signals here instead of waiting for it. The read stays untracked so the
+   * caller's own effect does not subscribe to them.
+   */
+  private pushUntracked(): void {
+    if (!this.isBrowser) return;
+    untracked(() => {
+      this.push();
+    });
   }
 }

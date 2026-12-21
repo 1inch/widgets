@@ -14,6 +14,23 @@
 
 import { isGatewayPath, normalizeFetchInit, type WidgetBridgeFetchInit } from "./widget-bridge-fetch";
 import { sanitizeBridgeHeaders } from "./widget-bridge-request";
+import {
+  bridgeReplay,
+  bridgeRequestKey,
+  bufferBridgeResponse,
+  DEFAULT_RETRY_POLICY,
+  InflightCoalescer,
+  isRetryableStatus,
+  nextDelay,
+  parseRetryAfter,
+  readLimitBucket,
+  readRefusalCode,
+  RETRY_AFTER_HEADER,
+  toBridgeResponse,
+  WidgetBridgeRateLimitError,
+  type BufferedBridgeResponse,
+  type WidgetBridgeRetryPolicy
+} from "./widget-bridge-retry";
 import type { WidgetBridgeGetSessionToken } from "./widget-bridge-session";
 import { bridgeRequestUrl } from "./widget-bridge-url";
 
@@ -72,6 +89,16 @@ export interface WidgetBridgeClientOptions {
   isBrowser: boolean;
   /** Present only for an integrator that has its own backend. */
   getSessionToken?: WidgetBridgeGetSessionToken;
+  /**
+   * Tuning for the 429 policy. Omitted fields keep {@link DEFAULT_RETRY_POLICY}.
+   * Set `maxAttempts: 1` to disable retrying; coalescing is separate.
+   */
+  retry?: Partial<WidgetBridgeRetryPolicy>;
+  /**
+   * Share one bridge call between identical concurrent reads. Defaults to `true`.
+   * Turn it off for a surface that must issue every read it is asked for.
+   */
+  coalesceReads?: boolean;
 }
 /**
  * Owns the loader script, the hidden iframe and the in-flight calls.
@@ -94,6 +121,8 @@ export class WidgetBridgeClient {
   private manualDisconnects = 0;
   private publishableKeys: Readonly<Record<string, string>>;
   private sessionTokenHook: WidgetBridgeGetSessionToken | undefined;
+  private readonly retryPolicy: WidgetBridgeRetryPolicy;
+  private readonly coalescer = new InflightCoalescer<Response | BufferedBridgeResponse>();
   /**
    * The one function the loader is ever handed. It looks the hook up at call
    * time, so a proactive refresh or a 401 retry after {@link setSessionTokenHook}
@@ -110,6 +139,7 @@ export class WidgetBridgeClient {
   constructor(private readonly options: WidgetBridgeClientOptions) {
     this.publishableKeys = options.publishableKeys;
     this.sessionTokenHook = options.getSessionToken;
+    this.retryPolicy = { ...DEFAULT_RETRY_POLICY, ...options.retry };
   }
 
   /** True once {@link dispose} has run. A disposed client refuses every call for good. */
@@ -198,7 +228,7 @@ export class WidgetBridgeClient {
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error("Widget bridge request was rejected."));
     }
-    return this.dispatch(path, normalized);
+    return this.send(path, normalized);
   }
 
   /**
@@ -245,6 +275,105 @@ export class WidgetBridgeClient {
     this.dropConnection();
   }
 
+  /**
+   * One logical call: coalesced when it is a read, retried per the 429 policy.
+   *
+   * Both belong here rather than in an adapter, so Angular and React inherit one
+   * implementation. Coalescing wraps the retry loop, not the other way round: two
+   * identical reads share one attempt sequence, so a refusal is waited out once.
+   */
+  private send(path: string, init: WidgetBridgeFetchInit | undefined): Promise<Response> {
+    const method = init?.method ?? "GET";
+    const coalesce = this.options.coalesceReads !== false && bridgeReplay(method, path) === "safe";
+    if (!coalesce) return this.withRetry(path, init);
+
+    // The key names the connection as well as the request: two calls under
+    // different publishable keys are different sessions and must not share an
+    // answer, and a key switch mid-flight must not join the old iframe's call.
+    const key = `${this.generation}\u0000${this.integratorKey ?? ""}\u0000${bridgeRequestKey({
+      method,
+      path,
+      ...(init?.query ? { query: init.query } : {}),
+      ...(init?.body !== undefined ? { body: init.body } : {}),
+      ...(init?.headers ? { headers: init.headers } : {})
+    })}`;
+
+    return this.coalescer
+      .join(
+        key,
+        async (signal, context) => {
+          const response = await this.withRetry(path, withSignal(init, signal));
+          // Close before deciding: a caller that arrives between this point and
+          // the answer must not attach to a result it would have to share.
+          context.close();
+          // A lone caller keeps the transport's own Response. Only a shared call
+          // buffers, because a Response body can be read once.
+          return context.shared() ? bufferBridgeResponse(response) : response;
+        },
+        init?.signal
+      )
+      .then((result) => (result instanceof Response ? result : toBridgeResponse(result)));
+  }
+
+  /**
+   * Issues a call, waiting out a `429` the policy is willing to wait for.
+   *
+   * A response that is not retryable — a `401 WIDGET_SESSION_REVOKED`, a `403
+   * scope_denied`, a write that must not be replayed — is returned as is on the
+   * first answer, so the caller sees the gateway's own refusal. Only a spent
+   * budget the policy will not sit through rejects, with
+   * {@link WidgetBridgeRateLimitError}.
+   */
+  private async withRetry(path: string, init: WidgetBridgeFetchInit | undefined): Promise<Response> {
+    const method = init?.method ?? "GET";
+    const replayable = bridgeReplay(method, path) === "safe";
+    const maxAttempts = replayable ? Math.max(1, this.retryPolicy.maxAttempts) : 1;
+
+    for (let attempt = 1; ; attempt += 1) {
+      const response = await this.dispatch(path, init);
+      if (!isRetryableStatus(response.status)) return response;
+
+      // A write, or the last permitted attempt: stop and hand the refusal back.
+      if (attempt >= maxAttempts) {
+        throw await rateLimitError(response, attempt, method, path);
+      }
+
+      const advertised = parseRetryAfter(response.headers.get(RETRY_AFTER_HEADER));
+      const delay = nextDelay(attempt - 1, advertised, this.retryPolicy);
+      // `null` means the advertised wait is longer than an interactive call may
+      // block for. Surface it instead of hanging the caller's UI.
+      if (delay === null) {
+        throw await rateLimitError(response, attempt, method, path);
+      }
+      await this.wait(delay, init?.signal);
+    }
+  }
+
+  /** Sleeps, rejecting at once when the caller aborts rather than after the wait. */
+  private wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError(signal));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(abortError(signal as AbortSignal));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /**
+   * One bridge round trip: resolves the active connection and posts the request.
+   * Retries and coalescing live in {@link send} / {@link withRetry}; this method
+   * is the transport, and it still retries a key switch.
+   */
   private async dispatch(path: string, init: WidgetBridgeFetchInit | undefined): Promise<Response> {
     const signal = init?.signal;
     for (let attempt = 0; attempt < MAX_KEY_SWITCHES; attempt += 1) {
@@ -530,6 +659,40 @@ function readHostApi(scope: object): WidgetBridgeHostApi | null {
 
 function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+/** The same init with a different abort signal, used by the coalescer. */
+function withSignal(
+  init: WidgetBridgeFetchInit | undefined,
+  signal: AbortSignal
+): WidgetBridgeFetchInit | undefined {
+  return { ...(init ?? {}), signal };
+}
+
+/**
+ * Turns a final 429 into {@link WidgetBridgeRateLimitError}.
+ *
+ * Read through the policy's own helpers so the bucket name and the advertised
+ * wait are parsed in exactly one place. A write is reported with the same shape:
+ * the integrator still needs to know which budget refused and how long to wait,
+ * even though the client will not replay it.
+ */
+async function rateLimitError(
+  response: Response,
+  attempts: number,
+  method: string,
+  path: string
+): Promise<WidgetBridgeRateLimitError> {
+  const bucket = readLimitBucket(response.headers);
+  const retryAfterMs = parseRetryAfter(response.headers.get(RETRY_AFTER_HEADER));
+  const refusal = await readRefusalCode(response);
+  const error = new WidgetBridgeRateLimitError({ bucket, retryAfterMs, attempts, response });
+  // The refusal code is worth keeping for a caller that logs, but the budget and
+  // the wait are what a surface renders, so the message stays about those.
+  if (refusal !== null && bridgeReplay(method, path) === "never") {
+    error.cause = refusal;
+  }
+  return error;
 }
 
 /**

@@ -34,10 +34,15 @@ export default tseslint.config(
     extends: [eslint.configs.recommended],
     languageOptions: {
       sourceType: "module",
+      // A Node script, not a browser module: `fetch`/`URL`/`setTimeout` are the
+      // Node globals, so they have to be declared here rather than inferred.
       globals: {
         Buffer: "readonly",
+        URL: "readonly",
         console: "readonly",
-        process: "readonly"
+        fetch: "readonly",
+        process: "readonly",
+        setTimeout: "readonly"
       }
     }
   }

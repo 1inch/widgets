@@ -39,7 +39,10 @@ const PK = "pk_4HR3tJ90E3DwvzKoYMwly3J6RwQd1sju";
 const WINDOW_MS = 60_000;
 const COOLDOWN_MS = WINDOW_MS + 5_000;
 
-const CHAINS = [1, 10, 137, 8453, 42161, 56, 43114, 250, 100, 324, 59144, 534352, 7777777, 81457, 1284, 42220, 25];
+// Chains the staging gateway serves. 534352, 7777777 and 81457 answer 400 here
+// regardless of budget, so they are excluded: a malformed-route refusal is not a
+// budget decision and would pollute the admitted/refused split.
+const CHAINS = [1, 10, 137, 8453, 42161, 56, 43114, 250, 100, 324, 59144, 1284, 42220];
 const TOKENS = [
   "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
   "0xdAC17F958D2ee523a2206206994597C13D831ec7",
@@ -293,8 +296,15 @@ async function runPolicy(token, questions, repeats) {
 function tally(name, questions, calls, wallMs, typedErrors) {
   const buckets = {};
   const statuses = {};
+  // Anything that is neither a success nor a budget refusal: a malformed route,
+  // an unsupported chain. Surfaced so it can be removed rather than absorbed.
+  const other = {};
   for (const call of calls) {
     statuses[String(call.status)] = (statuses[String(call.status)] ?? 0) + 1;
+    if (call.status >= 400 && call.status !== 429) {
+      const key = `${call.status} ${call.path}`;
+      other[key] = (other[key] ?? 0) + 1;
+    }
     if (call.status !== 429) continue;
     const bucket = call.bucket ?? "none";
     buckets[bucket] = (buckets[bucket] ?? 0) + 1;
@@ -329,6 +339,7 @@ function tally(name, questions, calls, wallMs, typedErrors) {
     typedErrors,
     buckets,
     statuses,
+    other,
     retryGapsMs
   };
 }
@@ -349,6 +360,7 @@ function summarise(result) {
     `  wall time          : ${result.wallMs} ms`,
     `  typed rate-limit   : ${result.typedErrors}`,
     `  statuses           : ${JSON.stringify(result.statuses)}`,
+    `  non-2xx/429        : ${JSON.stringify(result.other)}`,
     `  refused by bucket  : ${JSON.stringify(result.buckets)}`,
     `  retry gap p50      : ${p50 === null ? "n/a" : `${p50} ms`} (n=${result.retryGapsMs.length})`
   ].join("\n");
@@ -385,9 +397,9 @@ async function main() {
   // Five questions fits inside even a penalised `web3:rpc` window, so both runs
   // answer the same questions instead of measuring different ceilings.
   const small = questionsFor(5);
-  // The wide storm: 31 questions, the shape that produced "140 eth_getCode calls
+  // The wide run: 30 questions, the shape that produced "140 eth_getCode calls
   // for 13 distinct questions" on staging.
-  const wide = questionsFor(31);
+  const wide = questionsFor(30);
 
   const stockSmall = await measured("stock small", runStock, small, repeats);
   const policySmall = await measured("policy small", runPolicy, small, repeats);

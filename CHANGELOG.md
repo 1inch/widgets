@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+- feat(DPA2-000): retry 429s inside the widget client with one shared policy
+
 ## 0.1.2
 
 - fix(DPA2-000): delegate the session hook so a live getSessionToken reaches the iframe (#3)

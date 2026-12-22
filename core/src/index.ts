@@ -48,3 +48,27 @@ export {
 } from "./lib/widget-bridge-request";
 
 export { WidgetBridgeClient, type WidgetBridgeClientOptions } from "./lib/widget-bridge-client";
+
+export {
+  BRIDGE_REPLAY_RULES,
+  DEFAULT_RETRY_POLICY,
+  InflightCoalescer,
+  LIMIT_BUCKET_HEADER,
+  RETRY_AFTER_HEADER,
+  WIDGET_LIMIT_BUCKETS,
+  WidgetBridgeNonRetryableError,
+  WidgetBridgeRateLimitError,
+  backoffDelay,
+  bridgeReplay,
+  bridgeRequestKey,
+  defaultReplay,
+  isRetryableStatus,
+  nextDelay,
+  parseRetryAfter,
+  readLimitBucket,
+  readRefusalCode,
+  type BridgeReplay,
+  type BridgeReplayRule,
+  type WidgetBridgeRetryPolicy,
+  type WidgetLimitBucket
+} from "./lib/widget-bridge-retry";

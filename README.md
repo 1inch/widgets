@@ -99,6 +99,47 @@ A `getSessionToken` prop is pushed into the running client on every render, so a
 new inline arrow is what the next session mint calls. Adding or removing the prop
 reconnects once, because the iframe's session mode changed.
 
+## Rate limits
+
+The gateway refuses widget traffic with `429` and says how long to wait
+(`Retry-After`) and which budget refused (`X-Widget-Limit-Bucket`). Core applies
+one policy to both adapters, so an app does not write retry logic of its own.
+
+- **A short `Retry-After` is waited out**, in seconds or as an HTTP-date. When the
+  header is absent, the client backs off exponentially with full jitter.
+- **A long `Retry-After` is not waited for.** Above `maxRetryAfterMs` (2000 by
+  default) the call rejects immediately instead of hanging a click. The gateway's
+  `60` is well above it, so a spent budget surfaces at once.
+- **A write is never replayed.** Order submission (`/fusion/orders`,
+  `/fusion-plus/orders`, `/cross-chain/orders`), the relayer and orderbook writes
+  are refused on the first answer. Which paths are replayable is a documented
+  table (`BRIDGE_REPLAY_RULES`), not a method check.
+- **Identical concurrent reads share one call**, so probing the same question many
+  times costs one round trip. Nothing is cached: an entry lives only while its
+  request is in flight. Pass `coalesceReads: false` for a surface that needs every
+  read issued.
+- **A dead session is not retried.** `401 WIDGET_SESSION_REVOKED` and
+  `403 scope_denied` come back to the caller unchanged.
+
+When the policy gives up it rejects with `WidgetBridgeRateLimitError`, carrying
+the budget name and the advertised wait:
+
+```ts
+import { WidgetBridgeRateLimitError } from "@1inch/widgets";
+
+try {
+  const response = await bridge.fetch("/web3/1", { method: "POST", body: rpc });
+} catch (error) {
+  if (error instanceof WidgetBridgeRateLimitError) {
+    // error.bucket          -> "session-across", "scope", … or null
+    // error.retryAfterSeconds -> 60, or null when the gateway sent no header
+  }
+}
+```
+
+Tune it per client with `retry: { maxAttempts, baseDelayMs, maxBackoffMs, maxRetryAfterMs }`.
+`maxAttempts: 1` disables retrying.
+
 ## What this package does not carry
 
 No scope catalogue, no route patterns and no plan rules. Those stay on the

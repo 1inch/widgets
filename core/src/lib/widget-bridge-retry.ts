@@ -181,10 +181,8 @@ export function parseRetryAfter(value: string | null | undefined, now: number = 
   const trimmed = value.trim();
   if (trimmed === "") return null;
 
-  if (/^\d+$/.test(trimmed)) {
-    const seconds = Number(trimmed);
-    return Number.isSafeInteger(seconds) ? seconds * 1000 : null;
-  }
+  const delta = deltaSeconds(trimmed);
+  if (delta !== null) return delta;
 
   // Only a date form reaches `Date.parse`. Without this guard a stray token such
   // as "-5" parses as a year rather than failing, which would turn a malformed
@@ -193,6 +191,107 @@ export function parseRetryAfter(value: string | null | undefined, now: number = 
   const at = Date.parse(trimmed);
   if (Number.isNaN(at)) return null;
   return Math.max(0, at - now);
+}
+
+function deltaSeconds(value: string): number | null {
+  const token = value.split(",")[0]?.trim() ?? "";
+  if (!/^\d+$/.test(token)) return null;
+  const seconds = Number(token);
+  return Number.isSafeInteger(seconds) ? seconds * 1000 : null;
+}
+
+const GATEWAY_RETRY_AFTER_BODY = /retry in (\d+) seconds?/i;
+
+interface BridgeHttpPayload {
+  status: number;
+  statusText: string;
+  headers: Record<string, unknown>;
+  body: string | null;
+}
+
+export function bridgeResponseFromTransport(value: unknown): Response {
+  if (typeof Response !== "undefined" && value instanceof Response) return value;
+  if (!isBridgeHttpPayload(value)) {
+    throw new Error("Widget bridge returned an invalid HTTP response");
+  }
+  const headers = new Headers();
+  for (const [name, header] of Object.entries(value.headers)) {
+    if (typeof header === "string") headers.set(name, header);
+    else if (typeof header === "number" && Number.isFinite(header)) headers.set(name, String(header));
+  }
+  const body = value.body === null || isNullBodyStatus(value.status) ? null : value.body;
+  return new Response(body, { status: value.status, statusText: value.statusText, headers });
+}
+
+export function readHeader(headers: unknown, name: string): string | null {
+  if (typeof headers !== "object" || headers === null) return null;
+  const record = headers as Record<string, unknown> & {
+    get?: (headerName: string) => unknown;
+  };
+  if (typeof record.get === "function") {
+    const value = record.get(name);
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(record)) {
+    if (key.toLowerCase() === wanted && (typeof value === "string" || typeof value === "number")) {
+      const text = String(value).trim();
+      if (text.length > 0) return text;
+    }
+  }
+  return null;
+}
+
+export async function responseWithVisibleRetryAfter(response: Response): Promise<Response> {
+  if (!isRetryableStatus(response.status)) return response;
+  if (parseRetryAfter(readHeader(response.headers, RETRY_AFTER_HEADER)) !== null) return response;
+  const recovered = await retryAfterFromGatewayBody(response);
+  if (recovered === null) return response;
+  const headers = new Headers();
+  response.headers.forEach((value, headerName) => {
+    headers.set(headerName, value);
+  });
+  headers.set(RETRY_AFTER_HEADER, recovered);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
+async function retryAfterFromGatewayBody(response: Response): Promise<string | null> {
+  if (!response.body) return null;
+  let text: string;
+  try {
+    text = await response.clone().text();
+  } catch {
+    return null;
+  }
+  if (text.length === 0 || text.length > 4096) return null;
+  const seconds = GATEWAY_RETRY_AFTER_BODY.exec(text)?.[1];
+  if (seconds === undefined || !/^\d+$/.test(seconds)) return null;
+  return seconds;
+}
+
+function isBridgeHttpPayload(value: unknown): value is BridgeHttpPayload {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  const status = record["status"];
+  return (
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 200 &&
+    status <= 599 &&
+    typeof record["statusText"] === "string" &&
+    typeof record["headers"] === "object" &&
+    record["headers"] !== null &&
+    !Array.isArray(record["headers"]) &&
+    (record["body"] === null || typeof record["body"] === "string")
+  );
+}
+
+function isNullBodyStatus(status: number): boolean {
+  return status === 204 || status === 205 || status === 304;
 }
 
 /**
@@ -260,12 +359,7 @@ export class WidgetBridgeRateLimitError extends Error {
   /** The final refused response, for a caller that wants the body. */
   readonly response: Response;
 
-  constructor(input: {
-    bucket: string | null;
-    retryAfterMs: number | null;
-    attempts: number;
-    response: Response;
-  }) {
+  constructor(input: { bucket: string | null; retryAfterMs: number | null; attempts: number; response: Response }) {
     const wait =
       input.retryAfterMs === null ? "later" : `in ${Math.max(1, Math.ceil(input.retryAfterMs / 1000))} seconds`;
     const budget = input.bucket === null ? "The widget request budget" : `The widget ${input.bucket} budget`;
@@ -276,6 +370,18 @@ export class WidgetBridgeRateLimitError extends Error {
     this.retryAfterSeconds = input.retryAfterMs === null ? null : Math.max(1, Math.ceil(input.retryAfterMs / 1000));
     this.attempts = input.attempts;
     this.response = input.response;
+  }
+
+  get status(): number {
+    return RETRYABLE_STATUS;
+  }
+
+  get statusText(): string {
+    return this.response.statusText || "Too Many Requests";
+  }
+
+  get headers(): Headers {
+    return this.response.headers;
   }
 }
 

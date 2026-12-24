@@ -17,14 +17,17 @@ import { sanitizeBridgeHeaders } from "./widget-bridge-request";
 import {
   bridgeReplay,
   bridgeRequestKey,
+  bridgeResponseFromTransport,
   bufferBridgeResponse,
   DEFAULT_RETRY_POLICY,
   InflightCoalescer,
   isRetryableStatus,
   nextDelay,
   parseRetryAfter,
+  readHeader,
   readLimitBucket,
   readRefusalCode,
+  responseWithVisibleRetryAfter,
   RETRY_AFTER_HEADER,
   toBridgeResponse,
   WidgetBridgeRateLimitError,
@@ -330,7 +333,7 @@ export class WidgetBridgeClient {
     const maxAttempts = replayable ? Math.max(1, this.retryPolicy.maxAttempts) : 1;
 
     for (let attempt = 1; ; attempt += 1) {
-      const response = await this.dispatch(path, init);
+      const response = await responseWithVisibleRetryAfter(await this.dispatch(path, init));
       if (!isRetryableStatus(response.status)) return response;
 
       // A write, or the last permitted attempt: stop and hand the refusal back.
@@ -338,7 +341,7 @@ export class WidgetBridgeClient {
         throw await rateLimitError(response, attempt, method, path);
       }
 
-      const advertised = parseRetryAfter(response.headers.get(RETRY_AFTER_HEADER));
+      const advertised = parseRetryAfter(readHeader(response.headers, RETRY_AFTER_HEADER));
       const delay = nextDelay(attempt - 1, advertised, this.retryPolicy);
       // `null` means the advertised wait is longer than an interactive call may
       // block for. Surface it instead of hanging the caller's UI.
@@ -406,16 +409,18 @@ export class WidgetBridgeClient {
       signal?.addEventListener("abort", onAbort);
       this.inflight.add(controller);
       try {
-        const response = await untilAbort(
-          handle.fetch(path, { ...init, headers: sanitizeBridgeHeaders(init?.headers), signal: controller.signal }),
-          signal
-        );
+        const pending: Promise<unknown> = handle.fetch(path, {
+          ...init,
+          headers: sanitizeBridgeHeaders(init?.headers),
+          signal: controller.signal
+        });
+        const raw = await untilAbort(pending, signal);
         if (signal?.aborted) throw abortError(signal);
         // A dispose during the call is terminal, not a key switch to retry.
         if (this.disposed) throw new Error(DISPOSED_MESSAGE);
         if (this.stoppedByDisconnect(disconnectsAtStart)) throw disconnectingError();
         if (this.generation !== generation || this.integratorKey !== key || !this.enabled) continue;
-        return response;
+        return bridgeResponseFromTransport(raw);
       } catch (error) {
         if (signal?.aborted) throw abortError(signal);
         // Both checked before the superseded test. A dispose and an explicit
@@ -662,10 +667,7 @@ function abortError(signal: AbortSignal): unknown {
 }
 
 /** The same init with a different abort signal, used by the coalescer. */
-function withSignal(
-  init: WidgetBridgeFetchInit | undefined,
-  signal: AbortSignal
-): WidgetBridgeFetchInit | undefined {
+function withSignal(init: WidgetBridgeFetchInit | undefined, signal: AbortSignal): WidgetBridgeFetchInit | undefined {
   return { ...(init ?? {}), signal };
 }
 
@@ -684,7 +686,7 @@ async function rateLimitError(
   path: string
 ): Promise<WidgetBridgeRateLimitError> {
   const bucket = readLimitBucket(response.headers);
-  const retryAfterMs = parseRetryAfter(response.headers.get(RETRY_AFTER_HEADER));
+  const retryAfterMs = parseRetryAfter(readHeader(response.headers, RETRY_AFTER_HEADER));
   const refusal = await readRefusalCode(response);
   const error = new WidgetBridgeRateLimitError({ bucket, retryAfterMs, attempts, response });
   // The refusal code is worth keeping for a caller that logs, but the budget and

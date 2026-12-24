@@ -102,9 +102,34 @@ function bridgeHttpError(request: Parameters<HttpInterceptorFn>[0], error: unkno
   });
 }
 
-/** A carried `HttpHeaders` or `Headers` becomes the Angular type; anything else is dropped. */
 function transportHeaders(headers: unknown): HttpHeaders | undefined {
   if (headers instanceof HttpHeaders) return headers;
-  if (typeof Headers !== "undefined" && headers instanceof Headers) return new HttpHeaders(headers);
-  return undefined;
+  const values = headerRecord(headers);
+  return Object.keys(values).length > 0 ? new HttpHeaders(values) : undefined;
+}
+
+function headerRecord(headers: unknown): Record<string, string> {
+  const values: Record<string, string> = {};
+  if (typeof headers !== "object" || headers === null) return values;
+  const source = headers as {
+    forEach?: (visit: (value: string, name: string) => void) => void;
+    get?: (name: string) => unknown;
+  };
+  if (typeof source.forEach === "function") {
+    source.forEach((value, name) => {
+      if (typeof name === "string" && typeof value === "string" && value.length > 0) values[name] = value;
+    });
+  }
+  if (Object.keys(values).length === 0 && typeof source.get === "function") {
+    for (const name of ["retry-after", "x-widget-limit-bucket", "content-type", "x-widget-error", "x-request-id"]) {
+      const value = source.get(name);
+      if (typeof value === "string" && value.length > 0) values[name] = value;
+    }
+  }
+  if (Object.keys(values).length === 0) {
+    for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+      if (typeof value === "string" && value.length > 0) values[name] = value;
+    }
+  }
+  return values;
 }

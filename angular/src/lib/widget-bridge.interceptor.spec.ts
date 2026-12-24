@@ -548,6 +548,60 @@ describe("widgetBridgeInterceptor", () => {
     expect(at(options, 2).auth).not.toHaveProperty("getSessionToken");
   });
 
+  it("makes three attempts when a swap build stays a 429 with no Retry-After", async () => {
+    jest.spyOn(Math, "random").mockReturnValue(0);
+    const { http, calls, setResponse } = setup();
+    setResponse(() => Promise.resolve(new Response("slow down", { status: 429 })));
+
+    const error = await capture(http.get(bridged("/swap/v6.1/8453/swap")));
+
+    expect(calls).toHaveLength(3);
+    expect(error.status).toBe(429);
+    expect(error.headers.get("Retry-After")).toBeNull();
+  });
+
+  it("does not retry a swap build whose Retry-After exceeds the interactive cap", async () => {
+    const { http, calls, setResponse } = setup();
+    setResponse(() =>
+      Promise.resolve(
+        new Response("Widget request limit exceeded. Please retry in 60 seconds", {
+          status: 429,
+          headers: { "retry-after": "60", "content-type": "text/plain" }
+        })
+      )
+    );
+
+    const began = Date.now();
+    const error = await capture(http.get(bridged("/swap/v6.1/8453/swap")));
+
+    expect(calls).toHaveLength(1);
+    expect(Date.now() - began).toBeLessThan(500);
+    expect(error.status).toBe(429);
+    expect(error.headers.get("Retry-After")).toBe("60");
+  });
+
+  it("retries a one-second Retry-After once and then returns the swap build", async () => {
+    const answers = [
+      new Response("refused", { status: 429, headers: { "retry-after": "1" } }),
+      jsonResponse({ ok: true })
+    ];
+    let index = 0;
+    const { http, calls, setResponse } = setup();
+    setResponse(() => {
+      const next = answers[Math.min(index, answers.length - 1)];
+      index += 1;
+      if (!next) return Promise.resolve(jsonResponse({ ok: true }));
+      return Promise.resolve(next);
+    });
+
+    const began = Date.now();
+    const body = await firstValueFrom(http.get(bridged("/swap/v6.1/8453/swap")));
+
+    expect(body).toEqual({ ok: true });
+    expect(calls).toHaveLength(2);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(950);
+  });
+
   it("keeps a 401 body on the error path and does not retry it in the adapter", async () => {
     const { http, httpMock, setResponse, setSessionHook, options } = setup();
     const hook = jest.fn(() => Promise.resolve("token"));

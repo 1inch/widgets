@@ -20,7 +20,7 @@ interface ConnectOptions {
 
 interface HandleDouble {
   ready: Promise<void>;
-  fetch: jest.Mock<Promise<Response>, [string, { signal?: AbortSignal } | undefined]>;
+  fetch: jest.Mock<Promise<unknown>, [string, { signal?: AbortSignal } | undefined]>;
   disconnect: jest.Mock<void, []>;
 }
 
@@ -28,7 +28,7 @@ interface HandleDouble {
  * Installs a loader whose bridge answers from `respond`, in order, repeating the
  * last answer once the queue runs out. Each entry is the response for one call.
  */
-function installWidget(respond: Array<() => Response | Promise<Response>>): {
+function installWidget(respond: Array<() => unknown>): {
   connect: jest.Mock<HandleDouble, [ConnectOptions]>;
   calls: string[];
   /** Every bridge call issued, across every iframe a key switch opened. */
@@ -169,13 +169,109 @@ describe("retry after a 429", () => {
   });
 
   it("still reports the refusal when the response names no bucket, as a cached older loader does", async () => {
-    installWidget([() => new Response("slow down", { status: 429 })]);
+    const widget = installWidget([() => new Response("slow down", { status: 429 })]);
     const client = started({ retry: { baseDelayMs: 1, maxBackoffMs: 1 } });
 
     const error = await client.fetch("/token/v1.7/1/search").catch((cause: unknown) => cause);
 
+    expect(widget.calls).toHaveLength(3);
     expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
-    expect(error).toMatchObject({ bucket: null, retryAfterMs: null, retryAfterSeconds: null });
+    expect(error).toMatchObject({
+      bucket: null,
+      retryAfterMs: null,
+      retryAfterSeconds: null,
+      attempts: 3,
+      status: 429
+    });
+  });
+
+  it("makes three attempts for a persistent 429 with no Retry-After", async () => {
+    jest.spyOn(Math, "random").mockReturnValue(0);
+    const widget = installWidget([() => new Response("slow down", { status: 429 })]);
+    const client = started();
+
+    const error = await client.fetch("/swap/v6.1/8453/swap").catch((cause: unknown) => cause);
+
+    expect(widget.calls).toEqual(["/swap/v6.1/8453/swap", "/swap/v6.1/8453/swap", "/swap/v6.1/8453/swap"]);
+    expect(error).toMatchObject({ attempts: 3, retryAfterMs: null, status: 429 });
+  });
+
+  it("stops at one hit when Retry-After exceeds maxRetryAfter", async () => {
+    const widget = installWidget([() => tooMany("ip", "3")]);
+    const client = started();
+    const began = Date.now();
+
+    const error = await client.fetch("/swap/v6.1/8453/swap").catch((cause: unknown) => cause);
+
+    expect(widget.calls).toHaveLength(1);
+    expect(Date.now() - began).toBeLessThan(500);
+    expect(error).toMatchObject({ retryAfterMs: 3_000, retryAfterSeconds: 3, attempts: 1, status: 429 });
+  });
+
+  it("reads Retry-After from the bridge payload, whatever the header's case", async () => {
+    const widget = installWidget([
+      () => ({
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "Retry-After": "60", "X-Widget-Limit-Bucket": "scope" },
+        body: "refused"
+      })
+    ]);
+    const client = started();
+    const began = Date.now();
+
+    const error = await client.fetch("/swap/v6.1/8453/swap").catch((cause: unknown) => cause);
+
+    expect(widget.calls).toHaveLength(1);
+    expect(Date.now() - began).toBeLessThan(500);
+    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
+    const rateLimited = error as WidgetBridgeRateLimitError;
+    expect(rateLimited.bucket).toBe("scope");
+    expect(rateLimited.retryAfterSeconds).toBe(60);
+    expect(rateLimited.headers.get("retry-after")).toBe("60");
+    expect(rateLimited.status).toBe(429);
+  });
+
+  it("retries a one-second Retry-After carried only on the bridge payload", async () => {
+    const widget = installWidget([
+      () => ({
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "Retry-After": 1 },
+        body: "refused"
+      }),
+      () => ok("second")
+    ]);
+    const client = started();
+    const began = Date.now();
+
+    const response = await client.fetch("/swap/v6.1/8453/swap");
+
+    expect(await response.text()).toBe("second");
+    expect(widget.calls).toHaveLength(2);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(950);
+  });
+
+  it("recovers a stripped Retry-After from the gateway refusal text", async () => {
+    const widget = installWidget([
+      () =>
+        new Response("Widget request limit exceeded. Please retry in 60 seconds", {
+          status: 429,
+          headers: { "content-type": "text/plain" }
+        })
+    ]);
+    const client = started();
+    const began = Date.now();
+
+    const error = await client.fetch("/swap/v6.1/8453/swap").catch((cause: unknown) => cause);
+
+    expect(widget.calls).toHaveLength(1);
+    expect(Date.now() - began).toBeLessThan(500);
+    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
+    const rateLimited = error as WidgetBridgeRateLimitError;
+    expect(rateLimited.retryAfterSeconds).toBe(60);
+    expect(rateLimited.headers.get("retry-after")).toBe("60");
+    expect(await rateLimited.response.text()).toContain("60 seconds");
   });
 
   it("leaves a non-429 refusal alone, on the first answer", async () => {
@@ -220,9 +316,7 @@ describe("non-idempotent writes", () => {
     const widget = installWidget([() => tooMany("swap:write", "1")]);
     const client = started();
 
-    const error = await client
-      .fetch(path, { method: "POST", body: "{}" })
-      .catch((cause: unknown) => cause);
+    const error = await client.fetch(path, { method: "POST", body: "{}" }).catch((cause: unknown) => cause);
 
     // One call, and the caller still learns which budget refused and for how long.
     expect(widget.calls).toHaveLength(1);

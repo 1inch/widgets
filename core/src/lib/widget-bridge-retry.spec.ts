@@ -18,6 +18,8 @@ describe("parseRetryAfter", () => {
     expect(parseRetryAfter("60")).toBe(60_000);
     expect(parseRetryAfter("0")).toBe(0);
     expect(parseRetryAfter(" 7 ")).toBe(7_000);
+    expect(parseRetryAfter("60, 60")).toBe(60_000);
+    expect(parseRetryAfter("3, 1")).toBe(3_000);
   });
 
   it("reads an HTTP-date as the remaining time", () => {

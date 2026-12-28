@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- feat(DPA2-0000): allow x-locale through the bridge (#9)
+
 ## 0.3.1
 
 - fix(DPA2-0000): tombstone a coalesced entry before aborting it (#7)

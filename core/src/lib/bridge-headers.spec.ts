@@ -30,6 +30,10 @@ describe("sanitizeBridgeHeaders", () => {
     expect(sanitizeBridgeHeaders({ Accept: "text/plain" })).toEqual({ accept: "text/plain" });
   });
 
+  it("keeps x-locale and still drops an arbitrary header sent beside it", () => {
+    expect(sanitizeBridgeHeaders({ "X-Locale": "de-DE", "x-foo-bar": "1" })).toEqual({ "x-locale": "de-DE" });
+  });
+
   it("drops every other host header", () => {
     expect(
       sanitizeBridgeHeaders({

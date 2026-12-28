@@ -303,6 +303,19 @@ describe("widgetBridgeInterceptor", () => {
     });
   });
 
+  it("carries x-locale from the HttpClient request to the bridge and drops x-foo-bar", async () => {
+    const { http, calls } = setup();
+
+    await firstValueFrom(
+      http.get(bridged(), { headers: { "X-Locale": "de-DE", "x-foo-bar": "1", Authorization: "Bearer test" } })
+    );
+
+    expect(at(calls, 0).init?.headers).toEqual({
+      accept: "application/json, text/plain, */*",
+      "x-locale": "de-DE"
+    });
+  });
+
   it.each([
     ["json", "application/json, text/plain, */*"],
     ["text", "text/plain, */*"],

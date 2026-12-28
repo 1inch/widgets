@@ -2,9 +2,9 @@
  * Request shaping and response reading for the bridge, framework-free.
  *
  * The bridge transport is a `fetch`-shaped call whose body must be a string and
- * whose only headers are `accept` and `content-type`. This module owns the
- * conversion in both directions. An adapter maps its own request object onto
- * {@link bridgeFetchInit} and its own response object out of
+ * whose only headers are `accept`, `content-type` and `x-locale`. This module
+ * owns the conversion in both directions. An adapter maps its own request object
+ * onto {@link bridgeFetchInit} and its own response object out of
  * {@link readBridgeResponseBody}; nothing here imports a framework.
  */
 
@@ -55,13 +55,22 @@ export interface BridgeRequestShape {
   body: unknown;
   /** A `Content-Type` the caller set explicitly. Any other request header is dropped. */
   explicitContentType?: string | null;
+  /** A caller's `x-locale`. Passed through untouched; any other request header is dropped. */
+  locale?: string | null;
   /** Query carried out of the URL, if the adapter parsed one. */
   query?: Readonly<Record<string, string | readonly string[]>>;
   signal: AbortSignal;
 }
 
-/** The only request headers a bridged call may carry. Everything else is dropped. */
-export const BRIDGE_ALLOWED_REQUEST_HEADERS = ["accept", "content-type"] as const;
+/**
+ * The only request headers a bridged call may carry. Everything else is dropped.
+ *
+ * `x-locale` is here because the gateway answers in the caller's language and a
+ * dapp states that preference per request. It carries no credential, so allowing
+ * it does not widen what a host token can reach: every other header stays
+ * refused, which is what keeps `Authorization` and `cookie` off the wire.
+ */
+export const BRIDGE_ALLOWED_REQUEST_HEADERS = ["accept", "content-type", "x-locale"] as const;
 
 /**
  * Reduces a caller's headers to {@link BRIDGE_ALLOWED_REQUEST_HEADERS}.
@@ -90,8 +99,9 @@ export function sanitizeBridgeHeaders(
 
 /**
  * Maps a shaped request onto the bridge fetch init.
- * `accept` comes from the response type, and only an explicit `content-type`
- * survives: a bridged request carries no credential and no other header.
+ * `accept` comes from the response type, and only an explicit `content-type` and
+ * a caller's `x-locale` survive: a bridged request carries no credential and no
+ * other header.
  */
 export function bridgeFetchInit(
   shape: BridgeRequestShape,
@@ -109,8 +119,15 @@ export function bridgeFetchInit(
   const resolved = shape.explicitContentType ?? serialized.contentType;
   const headers: Record<string, string> = { accept: ACCEPT_BY_RESPONSE_TYPE[shape.responseType] };
   if (resolved !== null) headers["content-type"] = resolved;
+  if (typeof shape.locale === "string" && shape.locale.length > 0) headers["x-locale"] = shape.locale;
 
-  const init: WidgetBridgeFetchInit = { method: methodName, headers, signal: shape.signal };
+  // The allow-list is applied here too, so it is the one definition of what a
+  // bridged call may carry. `accept` is always present, so nothing is dropped.
+  const init: WidgetBridgeFetchInit = {
+    method: methodName,
+    headers: sanitizeBridgeHeaders(headers) ?? {},
+    signal: shape.signal
+  };
   if (shape.query) init.query = shape.query;
   if (serialized.body !== undefined) init.body = serialized.body;
   return init;

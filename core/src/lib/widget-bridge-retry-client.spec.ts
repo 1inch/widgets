@@ -168,6 +168,70 @@ describe("retry after a 429", () => {
     expect(rateLimited.message).toContain("scope");
   });
 
+  /**
+   * A `429` is the one status the policy retries, so it is also the only place the
+   * refusal code can be attached: `rateLimitError` reads it off the response that
+   * ended the retry loop. A surface that logs `cause` to tell a spent `scope`
+   * budget from a revoked session has nothing else to read.
+   */
+  it("carries the gateway refusal code on `cause` when the 429 names one in a header", async () => {
+    installWidget([
+      () =>
+        new Response("Widget request limit exceeded.", {
+          status: 429,
+          headers: { "x-widget-error": "scope_denied", "retry-after": "60" }
+        })
+    ]);
+    const client = started();
+
+    const error = await client.fetch("/token/v1.7/1/search").catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
+    // The refusal survives the typed error, so a caller can branch on the reason.
+    expect((error as Error).cause).toBe("scope_denied");
+  });
+
+  it("reads the refusal code out of the 429 body, not only the header", async () => {
+    installWidget([
+      () =>
+        new Response(JSON.stringify({ code: "WIDGET_SESSION_REVOKED" }), {
+          status: 429,
+          headers: { "content-type": "application/json" }
+        })
+    ]);
+    const client = started({ retry: { baseDelayMs: 1, maxBackoffMs: 1 } });
+
+    const error = await client.fetch("/token/v1.7/1/search").catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
+    expect((error as Error).cause).toBe("WIDGET_SESSION_REVOKED");
+    // The body is read from a clone, so the caller still gets its own copy.
+    expect(await (error as WidgetBridgeRateLimitError).response.json()).toEqual({
+      code: "WIDGET_SESSION_REVOKED"
+    });
+  });
+
+  it("leaves `cause` unset when the 429 carries JSON with no refusal code", async () => {
+    // A cached older loader forwards neither the bucket header nor a code, and the
+    // gateway's own rate-limit body has no `code` field either.
+    installWidget([
+      () =>
+        new Response(JSON.stringify({ message: "Widget request limit exceeded. Please retry in 60 seconds" }), {
+          status: 429,
+          headers: { "content-type": "application/json" }
+        })
+    ]);
+    const client = started({ retry: { baseDelayMs: 1, maxBackoffMs: 1 } });
+
+    const error = await client.fetch("/token/v1.7/1/search").catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
+    // Nothing named a reason, so `cause` must stay unset rather than echo the body.
+    expect((error as Error).cause).toBeUndefined();
+    // The wait is still what a surface renders, recovered from the body text.
+    expect(error).toMatchObject({ bucket: null, retryAfterSeconds: 60, status: 429 });
+  });
+
   it("still reports the refusal when the response names no bucket, as a cached older loader does", async () => {
     const widget = installWidget([() => new Response("slow down", { status: 429 })]);
     const client = started({ retry: { baseDelayMs: 1, maxBackoffMs: 1 } });

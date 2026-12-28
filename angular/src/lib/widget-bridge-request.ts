@@ -27,6 +27,7 @@ export function bridgeFetchInit(
       responseType: request.responseType as BridgeResponseType,
       body: request.body,
       explicitContentType: request.headers.get("Content-Type"),
+      locale: request.headers.get("x-locale"),
       ...(bridged.query ? { query: bridged.query } : {}),
       signal
     },

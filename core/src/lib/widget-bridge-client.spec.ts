@@ -12,7 +12,10 @@ interface ConnectOptions {
 interface HandleDouble {
   publishableKey: string;
   ready: Promise<void>;
-  fetch: jest.Mock<Promise<Response>, [string, { signal?: AbortSignal } | undefined]>;
+  fetch: jest.Mock<
+    Promise<Response>,
+    [string, { headers?: Readonly<Record<string, string>>; signal?: AbortSignal } | undefined]
+  >;
   disconnect: jest.Mock<void, []>;
 }
 
@@ -352,6 +355,17 @@ describe("WidgetBridgeClient in-place option updates", () => {
 });
 
 describe("WidgetBridgeClient.fetch", () => {
+  it("carries a caller's x-locale through to the outgoing request and drops x-foo-bar", async () => {
+    const widget = installWidget();
+    const client = ready(createClient());
+
+    void client.fetch("/swap", { headers: { "X-Locale": "de-DE", "x-foo-bar": "1" } }).catch(() => undefined);
+    await tick();
+
+    const sent = widget.handles[0]?.fetch.mock.calls[0]?.[1];
+    expect(sent?.headers).toEqual({ "x-locale": "de-DE" });
+  });
+
   it("rejects after 8 attempts when the integrator changes on every call", async () => {
     const client = ready(createClient());
     const attempts: string[] = [];

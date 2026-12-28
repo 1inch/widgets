@@ -15,12 +15,12 @@
 import { isGatewayPath, normalizeFetchInit, type WidgetBridgeFetchInit } from "./widget-bridge-fetch";
 import { sanitizeBridgeHeaders } from "./widget-bridge-request";
 import {
-  bridgeReplay,
   bridgeRequestKey,
   bridgeResponseFromTransport,
   bufferBridgeResponse,
   DEFAULT_RETRY_POLICY,
   InflightCoalescer,
+  isIdempotentMethod,
   isRetryableStatus,
   nextDelay,
   parseRetryAfter,
@@ -287,7 +287,9 @@ export class WidgetBridgeClient {
    */
   private send(path: string, init: WidgetBridgeFetchInit | undefined): Promise<Response> {
     const method = init?.method ?? "GET";
-    const coalesce = this.options.coalesceReads !== false && bridgeReplay(method, path) === "safe";
+    // Coalescing is a read-side fairness win: only a method whose repetition
+    // changes nothing on the server may share one in-flight answer.
+    const coalesce = this.options.coalesceReads !== false && isIdempotentMethod(method);
     if (!coalesce) return this.withRetry(path, init);
 
     // The key names the connection as well as the request: two calls under
@@ -321,24 +323,27 @@ export class WidgetBridgeClient {
   /**
    * Issues a call, waiting out a `429` the policy is willing to wait for.
    *
-   * A response that is not retryable — a `401 WIDGET_SESSION_REVOKED`, a `403
-   * scope_denied`, a write that must not be replayed — is returned as is on the
-   * first answer, so the caller sees the gateway's own refusal. Only a spent
-   * budget the policy will not sit through rejects, with
-   * {@link WidgetBridgeRateLimitError}.
+   * A `429` is retried on every route and from every upstream, because the
+   * gateway answered it before running the request: a replay cannot duplicate an
+   * order, a transaction or a charge. Any other answer — a `401`, a `403`, a
+   * `5xx`, a transport failure — is returned on the first response, because it
+   * may follow execution.
+   *
+   * The wait is `Retry-After` when the gateway sent one, jittered backoff when it
+   * did not, and a refusal the caller can render when the advertised wait is
+   * longer than an interactive call may block for. That last case rejects with
+   * {@link WidgetBridgeRateLimitError}, carrying the budget and the wait.
    */
   private async withRetry(path: string, init: WidgetBridgeFetchInit | undefined): Promise<Response> {
-    const method = init?.method ?? "GET";
-    const replayable = bridgeReplay(method, path) === "safe";
-    const maxAttempts = replayable ? Math.max(1, this.retryPolicy.maxAttempts) : 1;
+    const maxAttempts = Math.max(1, this.retryPolicy.maxAttempts);
 
     for (let attempt = 1; ; attempt += 1) {
       const response = await responseWithVisibleRetryAfter(await this.dispatch(path, init));
       if (!isRetryableStatus(response.status)) return response;
 
-      // A write, or the last permitted attempt: stop and hand the refusal back.
+      // The last permitted attempt: stop and hand the refusal back.
       if (attempt >= maxAttempts) {
-        throw await rateLimitError(response, attempt, method, path);
+        throw await rateLimitError(response, attempt);
       }
 
       const advertised = parseRetryAfter(readHeader(response.headers, RETRY_AFTER_HEADER));
@@ -346,7 +351,7 @@ export class WidgetBridgeClient {
       // `null` means the advertised wait is longer than an interactive call may
       // block for. Surface it instead of hanging the caller's UI.
       if (delay === null) {
-        throw await rateLimitError(response, attempt, method, path);
+        throw await rateLimitError(response, attempt);
       }
       await this.wait(delay, init?.signal);
     }
@@ -672,26 +677,19 @@ function withSignal(init: WidgetBridgeFetchInit | undefined, signal: AbortSignal
 }
 
 /**
- * Turns a final 429 into {@link WidgetBridgeRateLimitError}.
+ * Turns a final `429` into {@link WidgetBridgeRateLimitError}.
  *
  * Read through the policy's own helpers so the bucket name and the advertised
- * wait are parsed in exactly one place. A write is reported with the same shape:
- * the integrator still needs to know which budget refused and how long to wait,
- * even though the client will not replay it.
+ * wait are parsed in exactly one place. The refusal code, when the gateway sent
+ * one, is attached as `cause` for a caller that logs it; the budget and the wait
+ * are what a surface renders, so the message stays about those.
  */
-async function rateLimitError(
-  response: Response,
-  attempts: number,
-  method: string,
-  path: string
-): Promise<WidgetBridgeRateLimitError> {
+async function rateLimitError(response: Response, attempts: number): Promise<WidgetBridgeRateLimitError> {
   const bucket = readLimitBucket(response.headers);
   const retryAfterMs = parseRetryAfter(readHeader(response.headers, RETRY_AFTER_HEADER));
   const refusal = await readRefusalCode(response);
   const error = new WidgetBridgeRateLimitError({ bucket, retryAfterMs, attempts, response });
-  // The refusal code is worth keeping for a caller that logs, but the budget and
-  // the wait are what a surface renders, so the message stays about those.
-  if (refusal !== null && bridgeReplay(method, path) === "never") {
+  if (refusal !== null) {
     error.cause = refusal;
   }
   return error;

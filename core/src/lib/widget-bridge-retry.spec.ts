@@ -313,6 +313,124 @@ describe("InflightCoalescer", () => {
     expect(sharedSignal?.aborted).toBe(true);
   });
 
+  describe("a caller joining while the last waiter is leaving", () => {
+    // `release` runs a microtask or more after the abort, so the dying entry is
+    // still in the table when the next caller joins. It must not be handed the
+    // call that is already rejecting with the abort reason.
+    const deferred = (): { promise: Promise<string>; settle: (value: string) => void } => {
+      let settle: (value: string) => void = () => undefined;
+      const promise = new Promise<string>((resolve) => {
+        settle = resolve;
+      });
+      return { promise, settle };
+    };
+
+    it("starts a fresh call for the next caller instead of failing it with AbortError", async () => {
+      const coalescer = new InflightCoalescer<string>();
+      let calls = 0;
+      const runs: Array<{ signal: AbortSignal; settle: (value: string) => void }> = [];
+      const run = (signal: AbortSignal): Promise<string> => {
+        calls += 1;
+        const pending = deferred();
+        runs.push({ signal, settle: pending.settle });
+        // Stand-in for a fetch: the shared signal ends the call with its reason.
+        signal.addEventListener("abort", () => undefined, { once: true });
+        return pending.promise;
+      };
+
+      const first = new AbortController();
+      const abandoned = coalescer.join("k", run, first.signal);
+      first.abort();
+
+      // Same tick as the abort, before the abandoned call's `release` can run.
+      const second = coalescer.join("k", run);
+
+      expect(calls).toBe(2);
+      expect(runs[0]?.signal.aborted).toBe(true);
+      expect(runs[1]?.signal.aborted).toBe(false);
+
+      runs[1]?.settle("real value");
+      await expect(second).resolves.toBe("real value");
+      await expect(abandoned).rejects.toBeDefined();
+      // The fresh call is the only one that produced a value, so no duplicate
+      // answer was manufactured on top of a shared call.
+      expect(calls).toBe(2);
+    });
+
+    it("still shares the call with a waiter that stays attached", async () => {
+      const coalescer = new InflightCoalescer<string>();
+      let calls = 0;
+      const runs: Array<{ signal: AbortSignal; settle: (value: string) => void }> = [];
+      const run = (signal: AbortSignal): Promise<string> => {
+        calls += 1;
+        const pending = deferred();
+        runs.push({ signal, settle: pending.settle });
+        return pending.promise;
+      };
+
+      const first = new AbortController();
+      const abandoned = coalescer.join("k", run, first.signal);
+      const staying = coalescer.join("k", run);
+      expect(calls).toBe(1);
+
+      first.abort();
+      expect(runs[0]?.signal.aborted).toBe(false);
+
+      // A third caller arriving after the abort still joins the live call.
+      const late = coalescer.join("k", run);
+      expect(calls).toBe(1);
+
+      runs[0]?.settle("shared value");
+      await expect(staying).resolves.toBe("shared value");
+      await expect(late).resolves.toBe("shared value");
+      await expect(abandoned).rejects.toBeDefined();
+      expect(calls).toBe(1);
+    });
+
+    it("aborts the fresh call when its own last waiter leaves", async () => {
+      const coalescer = new InflightCoalescer<string>();
+      const signals: AbortSignal[] = [];
+      const run = (signal: AbortSignal): Promise<string> => {
+        signals.push(signal);
+        return new Promise<string>(() => undefined);
+      };
+
+      const first = new AbortController();
+      void coalescer.join("k", run, first.signal).catch(() => undefined);
+      first.abort();
+
+      const second = new AbortController();
+      void coalescer.join("k", run, second.signal).catch(() => undefined);
+      second.abort();
+
+      expect(signals).toHaveLength(2);
+      expect(signals[0]?.aborted).toBe(true);
+      expect(signals[1]?.aborted).toBe(true);
+    });
+
+    it("clear still aborts every call, including one started after an abort", async () => {
+      const coalescer = new InflightCoalescer<string>();
+      const signals: AbortSignal[] = [];
+      const run = (signal: AbortSignal): Promise<string> => {
+        signals.push(signal);
+        return new Promise<string>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      };
+
+      const first = new AbortController();
+      void coalescer.join("k", run, first.signal).catch(() => undefined);
+      first.abort();
+
+      const surviving = coalescer.join("k", run);
+      expect(coalescer.size).toBe(1);
+      coalescer.clear();
+      expect(coalescer.size).toBe(0);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+      await expect(surviving).rejects.toBeDefined();
+    });
+  });
+
   it("refuses a key that is already aborted instead of starting a call", async () => {
     const coalescer = new InflightCoalescer<string>();
     const controller = new AbortController();

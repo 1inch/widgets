@@ -552,8 +552,14 @@ export class InflightCoalescer<T> {
         if (detached) return;
         detached = true;
         entry.waiters -= 1;
-        // The last caller to leave takes the shared call with it.
+        // The last caller to leave takes the shared call with it. The tombstone
+        // goes down before the abort: `release` runs a microtask or more later,
+        // and until then the entry is still in the table, so without this a
+        // caller joining in that window attaches to a call already rejecting
+        // with the abort reason and fails with `AbortError` without ever
+        // reaching the transport. Marked closing, `join` starts a fresh call.
         if (entry.waiters <= 0 && !entry.settled) {
+          entry.closing = true;
           entry.controller.abort(abortReason(signal));
         }
         reject(abortReason(signal));

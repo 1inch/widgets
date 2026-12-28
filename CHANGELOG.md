@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- fix(DPA2-0000): tombstone a coalesced entry before aborting it (#7)
+
 ## 0.3.0
 
 - feat(DPA2-0000): retry a 429 on every route and raise the wait cap to 5s (#6)

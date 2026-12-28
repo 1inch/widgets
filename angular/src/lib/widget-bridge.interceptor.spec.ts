@@ -22,6 +22,7 @@ import {
   type WidgetBridgeFetchInit,
   type WidgetBridgeGetSessionToken
 } from "../index";
+import { WidgetBridgeRateLimitError } from "@1inch/widgets";
 
 const ORIGIN = "https://widget.business.1inch.com";
 const PREFIX = "https://proxy-app.1inch.com/v2.0";
@@ -152,6 +153,19 @@ async function capture(source: Observable<unknown>): Promise<HttpErrorResponse> 
     throw error;
   }
   throw new Error("Expected the bridge request to fail.");
+}
+
+/**
+ * The bridge's own refusal, as the adapter carries it: `HttpErrorResponse.error` is the
+ * `WidgetBridgeRateLimitError` the policy threw, so the attempt count and the advertised
+ * wait survive onto the Angular error a caller sees.
+ */
+function bridgeRefusalOn(error: HttpErrorResponse): WidgetBridgeRateLimitError {
+  const refusal = error.error;
+  if (!(refusal instanceof WidgetBridgeRateLimitError)) {
+    throw new Error(`Expected the bridge refusal on .error, got ${String(refusal)}`);
+  }
+  return refusal;
 }
 
 describe("widgetBridgeInterceptor", () => {
@@ -558,6 +572,9 @@ describe("widgetBridgeInterceptor", () => {
     expect(calls).toHaveLength(3);
     expect(error.status).toBe(429);
     expect(error.headers.get("Retry-After")).toBeNull();
+    // The adapter hands on the bridge's typed refusal, so the attempt count is the
+    // one the policy made rather than the one the transport happened to see.
+    expect(bridgeRefusalOn(error)).toMatchObject({ attempts: 3, code: "rate_limited", status: 429 });
   });
 
   it("does not retry a swap build whose Retry-After exceeds the interactive cap", async () => {
@@ -578,6 +595,14 @@ describe("widgetBridgeInterceptor", () => {
     expect(Date.now() - began).toBeLessThan(500);
     expect(error.status).toBe(429);
     expect(error.headers.get("Retry-After")).toBe("60");
+    // One attempt, and the advertised wait is on the typed refusal the caller gets,
+    // so a surface can render "try again in 60 s" rather than a bare 429.
+    expect(bridgeRefusalOn(error)).toMatchObject({
+      attempts: 1,
+      retryAfterMs: 60_000,
+      retryAfterSeconds: 60,
+      code: "rate_limited"
+    });
   });
 
   it("retries a one-second Retry-After once and then returns the swap build", async () => {

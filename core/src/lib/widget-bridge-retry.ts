@@ -9,19 +9,19 @@
  * abuse penalty armed. So the policy lives here, once, and both adapters inherit
  * it through {@link WidgetBridgeClient}.
  *
- * Three decisions are deliberately data-driven rather than buried in a branch:
+ * Two decisions, and only two:
  *
- *  - **What may be replayed.** {@link BRIDGE_REPLAY_RULES} is the table. Method
- *    alone is not enough: `POST /fusion/orders` submits an order and a duplicate
- *    order is worse than a 429, while `POST /web3/{chain}` carries only the
- *    read-only JSON-RPC methods the scope catalog allows.
+ *  - **What is retried.** A `429`, and nothing else. A `429` is the gateway
+ *    refusing the call before it ran anything, so replaying it cannot duplicate
+ *    an order, a transaction or a charge — whichever route or upstream produced
+ *    it. A `5xx`, a network error or a timeout may follow execution, so those are
+ *    returned on the first answer.
  *  - **How long to wait.** `Retry-After` wins when present, in seconds or as an
  *    HTTP-date. Exponential backoff with full jitter is the fallback, used only
- *    when the header is absent.
- *  - **When to stop waiting.** A long `Retry-After` is a refusal to serve, not a
- *    pause. Waiting 60 s inside a click hangs the UI, so a wait longer than
- *    {@link DEFAULT_MAX_RETRY_AFTER_MS} ends the call with a typed error the
- *    integrator can render instead.
+ *    when the header is absent. A wait longer than
+ *    {@link WidgetBridgeRetryPolicy.maxRetryAfterMs} is a refusal to serve, not a
+ *    pause: waiting it out inside a click hangs the UI, so the call ends with a
+ *    typed error the integrator can render instead.
  */
 
 /** The header the gateway sets on a 429: whole seconds until the window reopens. */
@@ -35,103 +35,36 @@ export const WIDGET_LIMIT_BUCKETS = ["session", "session-across", "scope", "ip",
 
 export type WidgetLimitBucket = (typeof WIDGET_LIMIT_BUCKETS)[number];
 
-/** The only status this policy retries. Every other refusal is a decision, not a wait. */
+/**
+ * The only status this policy retries. A `429` is the gateway's refusal, answered
+ * before the request ran, so it is the one answer that is always safe to repeat.
+ */
 export const RETRYABLE_STATUS = 429;
 
 /**
- * Replay safety for one class of gateway path.
+ * Whether a response is one this policy retries.
  *
- * `safe` means the request may be issued again after a 429: repeating it cannot
- * create a second order, a second transaction or a second charge. `never` means
- * a duplicate is worse than the refusal.
+ * A `429` is the gateway refusing the call before it ran anything, so a replay
+ * cannot duplicate an order, a transaction or a charge — on any route, from any
+ * upstream. Every other status, including a `5xx` and a transport failure, may
+ * follow execution, so it is returned to the caller on the first answer.
  */
-export type BridgeReplay = "safe" | "never";
-
-export interface BridgeReplayRule {
-  /** Gateway path the rule covers. Matched against the path, without the query. */
-  readonly pattern: RegExp;
-  /** HTTP methods the rule covers. `"all"` covers every method the bridge accepts. */
-  readonly methods: readonly string[] | "all";
-  readonly replay: BridgeReplay;
-  /** Why, in one line. This is the documentation, next to the decision. */
-  readonly reason: string;
+export function isRetryableStatus(status: number): boolean {
+  return status === RETRYABLE_STATUS;
 }
-
-/**
- * The replay table, most specific first.
- *
- * Read top to bottom: the first rule whose pattern and method match decides. A
- * path no rule claims falls back to {@link defaultReplay}, which is "a read is
- * safe, a write is not".
- */
-export const BRIDGE_REPLAY_RULES: readonly BridgeReplayRule[] = [
-  {
-    // Order submission. A 429 here means the order may or may not have been
-    // accepted; replaying it is how an integrator submits twice.
-    pattern: /^\/(fusion|fusion-plus|cross-chain)\/orders(\/|$)/,
-    methods: ["POST", "PUT", "PATCH"],
-    replay: "never",
-    reason: "Order submission: a duplicate order is worse than a refused one."
-  },
-  {
-    // The relayer takes a signed order and submits it. Same duplicate risk.
-    pattern: /^\/(fusion|fusion-plus|cross-chain)\/relayer(\/|$)/,
-    methods: ["POST", "PUT", "PATCH"],
-    replay: "never",
-    reason: "Relayer submission: a signed order must not be relayed twice."
-  },
-  {
-    // Building the executable transaction. No order exists and no state changes,
-    // so repeating it is how a refused build recovers. The chain segment is a
-    // chain id, not an address: `/swap/v6.0/{chainId}/swap`.
-    pattern: /^\/swap\/[^/]+\/[^/]+\/(swap|direct-call-swap)$/,
-    methods: "all",
-    replay: "safe",
-    reason: "Swap build: returns calldata and changes no server state."
-  },
-  {
-    // A widget session may call only the read-only JSON-RPC methods in the scope
-    // catalog (eth_sendRawTransaction and every debug/trace/admin method are
-    // refused before a node sees them), so the request body carries no write.
-    pattern: /^\/web3\/[0-9]+(\/(archive|full))?\/?$/,
-    methods: ["POST"],
-    replay: "safe",
-    reason: "Widget JSON-RPC is read-only by catalog: no state-changing method is allowed."
-  },
-  {
-    pattern: /^\/orderbook\//,
-    methods: ["POST", "PUT", "PATCH", "DELETE"],
-    replay: "never",
-    reason: "Orderbook write: building or cancelling a limit order is not repeatable."
-  }
-];
 
 /** Methods whose repetition changes nothing on the server. */
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 /**
- * The fallback when no rule matches: a read may be repeated, a write may not.
- * A gateway path this table has never seen is treated as a write until it is
- * classified, because a wrongly replayed write is unrecoverable and a wrongly
- * un-replayed read only costs a refusal.
- */
-export function defaultReplay(method: string): BridgeReplay {
-  return IDEMPOTENT_METHODS.has(method.toUpperCase()) ? "safe" : "never";
-}
-
-/**
- * Whether a request may be issued again after a 429.
+ * Whether two identical concurrent calls may share one answer.
  *
- * `path` is the gateway path without the query, as `fetch` receives it.
+ * This is a coalescing question, not a retry one: sharing an in-flight response
+ * is only safe when repeating the request would change nothing, which is a
+ * property of the method. A `POST` is never shared, whatever its path.
  */
-export function bridgeReplay(method: string, path: string): BridgeReplay {
-  const name = method.toUpperCase();
-  const bare = path.split("?")[0] ?? path;
-  for (const rule of BRIDGE_REPLAY_RULES) {
-    if (rule.methods !== "all" && !rule.methods.includes(name)) continue;
-    if (rule.pattern.test(bare)) return rule.replay;
-  }
-  return defaultReplay(name);
+export function isIdempotentMethod(method: string): boolean {
+  return IDEMPOTENT_METHODS.has(method.toUpperCase());
 }
 
 /** Tuning for the policy. Every field has a default; a caller overrides what it needs. */
@@ -147,9 +80,10 @@ export interface WidgetBridgeRetryPolicy {
   /** Ceiling for a computed backoff delay, before jitter. */
   maxBackoffMs: number;
   /**
-   * Longest advertised wait the policy will sit through. A `Retry-After` above
-   * this ends the call with {@link WidgetBridgeRateLimitError} instead of
-   * blocking the caller, so one click never hangs for a minute.
+   * Longest advertised wait the policy will sit through, per attempt. A
+   * `Retry-After` at or under this is waited out and the call retried; anything
+   * above ends the call with {@link WidgetBridgeRateLimitError} instead of
+   * blocking the caller, so one click never appears to hang.
    */
   maxRetryAfterMs: number;
 }
@@ -157,16 +91,18 @@ export interface WidgetBridgeRetryPolicy {
 /**
  * Interactive defaults.
  *
- * `maxRetryAfterMs` is 2000: a short wait is honoured because it is cheaper than
- * failing, and anything longer is a refusal the integrator should render. The
- * gateway's staging 429 advertises 60 s, so in practice a spent budget surfaces
- * immediately rather than retrying.
+ * `maxRetryAfterMs` is 5000: a wait of up to five seconds is honoured because it
+ * is cheaper than failing a click the visitor just made, and anything longer is a
+ * refusal the integrator should render. The budget is per attempt, so two
+ * consecutive `Retry-After: 3` answers are both waited out, while a single
+ * `Retry-After: 6` throws at once. The gateway's staging 429 advertises 60 s, so
+ * in practice a spent budget surfaces immediately rather than retrying.
  */
 export const DEFAULT_RETRY_POLICY: WidgetBridgeRetryPolicy = {
   maxAttempts: 3,
   baseDelayMs: 250,
   maxBackoffMs: 2000,
-  maxRetryAfterMs: 2000
+  maxRetryAfterMs: 5000
 };
 
 /**
@@ -429,11 +365,6 @@ export async function readRefusalCode(response: Response): Promise<string | null
   } catch {
     return null;
   }
-}
-
-/** Whether a status is one the policy retries. */
-export function isRetryableStatus(status: number): boolean {
-  return status === RETRYABLE_STATUS;
 }
 
 /**

@@ -197,7 +197,7 @@ describe("retry after a 429", () => {
   });
 
   it("stops at one hit when Retry-After exceeds maxRetryAfter", async () => {
-    const widget = installWidget([() => tooMany("ip", "3")]);
+    const widget = installWidget([() => tooMany("ip", "6")]);
     const client = started();
     const began = Date.now();
 
@@ -205,7 +205,7 @@ describe("retry after a 429", () => {
 
     expect(widget.calls).toHaveLength(1);
     expect(Date.now() - began).toBeLessThan(500);
-    expect(error).toMatchObject({ retryAfterMs: 3_000, retryAfterSeconds: 3, attempts: 1, status: 429 });
+    expect(error).toMatchObject({ retryAfterMs: 6_000, retryAfterSeconds: 6, attempts: 1, status: 429 });
   });
 
   it("reads Retry-After from the bridge payload, whatever the header's case", async () => {
@@ -307,24 +307,60 @@ describe("retry after a 429", () => {
   });
 });
 
-describe("non-idempotent writes", () => {
+describe("a write, on a route that used to be one-attempt", () => {
   it.each([
-    ["fusion order", "/fusion/orders/v2.0/1/submit"],
-    ["fusion-plus order", "/fusion-plus/orders/v1.1/1/submit"],
-    ["cross-chain order", "/cross-chain/orders"]
-  ])("never replays a %s", async (_name, path) => {
-    const widget = installWidget([() => tooMany("swap:write", "1")]);
-    const client = started();
+    ["cross-chain relayer", "/cross-chain/relayer"],
+    ["cross-chain relayer submit", "/cross-chain/relayer/v1.2/submit"],
+    ["cross-chain relayer secret", "/cross-chain/relayer/v1.2/submit/secret"],
+    ["cross-chain order", "/cross-chain/orders"],
+    ["fusion order", "/fusion/orders/v2.0/1/submit"]
+  ])("retries a 429 under the cap on a %s POST", async (_name, path) => {
+    // A 429 is the gateway refusing before it ran anything, so the replay cannot
+    // duplicate an order. Every route behaves the same way.
+    const widget = installWidget([() => tooMany("swap:write", "0"), () => ok("relayed")]);
+    const client = started({ retry: { maxAttempts: 2 } });
 
-    const error = await client.fetch(path, { method: "POST", body: "{}" }).catch((cause: unknown) => cause);
+    const response = await client.fetch(path, { method: "POST", body: "{}" });
 
-    // One call, and the caller still learns which budget refused and for how long.
-    expect(widget.calls).toHaveLength(1);
-    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
-    expect(error).toMatchObject({ bucket: "swap:write", retryAfterMs: 1000 });
+    expect(await response.text()).toBe("relayed");
+    expect(widget.calls).toHaveLength(2);
   });
 
-  it("replays a swap build, which is safe to repeat", async () => {
+  it.each([
+    ["cross-chain relayer", "/cross-chain/relayer"],
+    ["cross-chain order", "/cross-chain/orders"]
+  ])("gives a %s POST exactly one attempt on a 500, which may have run", async (_name, path) => {
+    const widget = installWidget([() => new Response("upstream exploded", { status: 500 })]);
+    const client = started();
+
+    const response = await client.fetch(path, { method: "POST", body: "{}" });
+
+    expect(response.status).toBe(500);
+    expect(widget.calls).toHaveLength(1);
+  });
+
+  it("gives a 503 exactly one attempt even when it carries Retry-After", async () => {
+    // Only a 429 is a refusal the gateway answers before running the request.
+    const widget = installWidget([() => new Response("unavailable", { status: 503, headers: { "retry-after": "0" } })]);
+    const client = started({ retry: { maxAttempts: 3 } });
+
+    const response = await client.fetch("/cross-chain/relayer", { method: "POST", body: "{}" });
+
+    expect(response.status).toBe(503);
+    expect(widget.calls).toHaveLength(1);
+  });
+
+  it("gives a network failure exactly one attempt", async () => {
+    const widget = installWidget([() => Promise.reject(new Error("socket closed"))]);
+    const client = started();
+
+    const error = await client.fetch("/cross-chain/relayer", { method: "POST", body: "{}" }).catch((c: unknown) => c);
+
+    expect(widget.calls).toHaveLength(1);
+    expect(error).not.toBeInstanceOf(WidgetBridgeRateLimitError);
+  });
+
+  it("retries a swap build the same way, since the rule is the response", async () => {
     const widget = installWidget([() => tooMany("swap:write", "0"), () => ok("built")]);
     const client = started({ retry: { maxAttempts: 2 } });
 
@@ -333,6 +369,62 @@ describe("non-idempotent writes", () => {
     expect(await response.text()).toBe("built");
     expect(widget.calls).toHaveLength(2);
   });
+});
+
+describe("the interactive wait cap", () => {
+  it("waits out a Retry-After at the cap and retries", async () => {
+    const widget = installWidget([() => tooMany("scope", "5"), () => ok("second")]);
+    const client = started();
+
+    const began = Date.now();
+    const response = await client.fetch("/token/v1.7/1/search");
+
+    expect(await response.text()).toBe("second");
+    expect(widget.calls).toHaveLength(2);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(4_900);
+  }, 20_000);
+
+  it("throws at once when Retry-After is above the cap, naming the wait", async () => {
+    const widget = installWidget([() => tooMany("scope", "6")]);
+    const client = started();
+
+    const began = Date.now();
+    const error = await client.fetch("/token/v1.7/1/search").catch((cause: unknown) => cause);
+
+    expect(widget.calls).toHaveLength(1);
+    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
+    expect(error).toMatchObject({ bucket: "scope", retryAfterMs: 6_000 });
+    // It must not sit through five seconds and then give up.
+    expect(Date.now() - began).toBeLessThan(1_000);
+  });
+
+  it("spends the cap per attempt, so two 3-second waits are both taken", async () => {
+    const widget = installWidget([() => tooMany("scope", "3"), () => tooMany("scope", "3"), () => ok("third")]);
+    const client = started({ retry: { maxAttempts: 3 } });
+
+    const response = await client.fetch("/token/v1.7/1/search");
+
+    expect(await response.text()).toBe("third");
+    expect(widget.calls).toHaveLength(3);
+  }, 20_000);
+
+  it("applies the same cap to a POST on the relayer route", async () => {
+    const above = installWidget([() => tooMany("swap:write", "6")]);
+    const error = await started()
+      .fetch("/cross-chain/relayer", { method: "POST", body: "{}" })
+      .catch((cause: unknown) => cause);
+
+    expect(above.calls).toHaveLength(1);
+    expect(error).toBeInstanceOf(WidgetBridgeRateLimitError);
+    expect(error).toMatchObject({ bucket: "swap:write", retryAfterMs: 6_000 });
+
+    Reflect.deleteProperty(window, "OneInchWidget");
+    const atCap = installWidget([() => tooMany("swap:write", "5"), () => ok("relayed")]);
+    const response = await started().fetch("/cross-chain/relayer", { method: "POST", body: "{}" });
+
+    expect(await response.text()).toBe("relayed");
+    expect(atCap.calls).toHaveLength(2);
+  }, 30_000);
 });
 
 describe("a session that is permanently dead", () => {

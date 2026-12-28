@@ -1,16 +1,15 @@
 import {
   backoffDelay,
-  bridgeReplay,
   bridgeRequestKey,
   DEFAULT_RETRY_POLICY,
-  defaultReplay,
   InflightCoalescer,
+  isIdempotentMethod,
+  isRetryableStatus,
   nextDelay,
   parseRetryAfter,
   readLimitBucket,
   readRefusalCode,
-  WidgetBridgeRateLimitError,
-  BRIDGE_REPLAY_RULES
+  WidgetBridgeRateLimitError
 } from "./widget-bridge-retry";
 
 describe("parseRetryAfter", () => {
@@ -80,63 +79,38 @@ describe("nextDelay", () => {
     expect(nextDelay(0, 60_000)).toBeNull();
   });
 
+  it("waits out an advertised 5 s, which is the interactive ceiling", () => {
+    expect(nextDelay(0, 5_000)).toBe(5_000);
+  });
+
+  it("refuses an advertised 6 s, which is above the ceiling", () => {
+    expect(nextDelay(0, 6_000)).toBeNull();
+  });
+
   it("falls back to jittered backoff when no header was sent", () => {
     expect(nextDelay(0, null, DEFAULT_RETRY_POLICY, () => 0.5)).toBe(125);
   });
 });
 
-describe("bridgeReplay", () => {
-  it("never replays order submission", () => {
-    for (const path of ["/fusion/orders/v2.0/1/submit", "/fusion-plus/orders/v1.1/1/submit", "/cross-chain/orders"]) {
-      expect(bridgeReplay("POST", path)).toBe("never");
+describe("isRetryableStatus", () => {
+  it("retries a 429 on every route, because the gateway refused before running it", () => {
+    expect(isRetryableStatus(429)).toBe(true);
+  });
+
+  it("retries nothing else, because every other answer may follow execution", () => {
+    for (const status of [200, 400, 401, 403, 404, 422, 500, 502, 503, 504]) {
+      expect(isRetryableStatus(status)).toBe(false);
     }
   });
+});
 
-  it("never replays the relayer", () => {
-    expect(bridgeReplay("POST", "/fusion/relayer/v2.0/1/submit")).toBe("never");
-    expect(bridgeReplay("POST", "/fusion-plus/relayer/v1.0/submit")).toBe("never");
-    expect(bridgeReplay("POST", "/cross-chain/relayer")).toBe("never");
-  });
-
-  it("replays reads of the order status, which the same prefix covers", () => {
-    expect(bridgeReplay("GET", "/fusion/orders/v2.0/1/0xabc/order/status")).toBe("safe");
-  });
-
-  it("replays a swap build, which changes no server state", () => {
-    expect(bridgeReplay("POST", "/swap/v6.0/1/swap")).toBe("safe");
-    expect(bridgeReplay("GET", "/swap/v6.0/1/direct-call-swap")).toBe("safe");
-  });
-
-  it("replays widget JSON-RPC, which the scope catalog restricts to read-only methods", () => {
-    expect(bridgeReplay("POST", "/web3/1")).toBe("safe");
-    expect(bridgeReplay("POST", "/web3/137/archive")).toBe("safe");
-    expect(bridgeReplay("POST", "/web3/137/full")).toBe("safe");
-  });
-
-  it("never replays an orderbook write", () => {
-    expect(bridgeReplay("POST", "/orderbook/v4.1/1/order")).toBe("never");
-    expect(bridgeReplay("DELETE", "/orderbook/v4.1/1/order/0xabc")).toBe("never");
-  });
-
-  it("falls back to method idempotence for a path no rule claims", () => {
-    expect(bridgeReplay("GET", "/token/v1.7/1/search")).toBe("safe");
-    expect(bridgeReplay("POST", "/unclassified/write")).toBe("never");
-    expect(defaultReplay("get")).toBe("safe");
-    expect(defaultReplay("POST")).toBe("never");
-  });
-
-  it("decides on the path, so a query cannot smuggle a write past a read rule", () => {
-    expect(bridgeReplay("POST", "/fusion/orders?x=1")).toBe("never");
-    expect(bridgeReplay("GET", "/token/v1.7/1/search?query=1INCH")).toBe("safe");
-  });
-
-  it("matches case-insensitively on the method", () => {
-    expect(bridgeReplay("post", "/fusion/orders")).toBe("never");
-  });
-
-  it("gives every rule a reason, so the table documents itself", () => {
-    for (const rule of BRIDGE_REPLAY_RULES) {
-      expect(rule.reason.length).toBeGreaterThan(10);
+describe("isIdempotentMethod", () => {
+  it("treats reads as shareable and writes as not", () => {
+    for (const method of ["GET", "HEAD", "OPTIONS", "get"]) {
+      expect(isIdempotentMethod(method)).toBe(true);
+    }
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "post"]) {
+      expect(isIdempotentMethod(method)).toBe(false);
     }
   });
 });
